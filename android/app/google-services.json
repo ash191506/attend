@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "944222000795",
+    "project_id": "gcp-attendance",
+    "storage_bucket": "gcp-attendance.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:944222000795:android:b07401eff592b1534b983e",
+        "android_client_info": {
+          "package_name": "com.example.gcop_pharmd_attendance"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBg3lCcelneF8MnpRPnj6fbnCTe9WSu4Jo"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
