@@ -12,7 +12,8 @@ import '../config/app_config.dart';
 import '../models/batch_model.dart';
 import '../models/student_model.dart';
 
-typedef StudentProfileMap = Map<String, dynamic>;
+typedef FirestoreMap = Map<String, dynamic>;
+typedef StudentProfileMap = FirestoreMap;
 
 class GoogleSignInStepResult {
   final User firebaseUser;
@@ -31,7 +32,7 @@ class GoogleSignInStepResult {
 class AuthDeviceService {
   final FirebaseFirestore _db = FirebaseFirestore.instance;
   final FirebaseAuth _auth = FirebaseAuth.instance;
-  final GoogleSignIn _googleSignIn = GoogleSignIn();
+  final GoogleSignIn _googleSignIn = GoogleSignIn(scopes: const ['email']);
   static const AndroidId _androidIdPlugin = AndroidId();
 
   static const String keyLoggedInRollNo = 'loggedInRollNo';
@@ -52,7 +53,7 @@ class AuthDeviceService {
   }
 
   /// Retrieve saved session if available
-  Future<Map<String, dynamic>?> getSavedSession() async {
+  Future<FirestoreMap?> getSavedSession() async {
     final prefs = await SharedPreferences.getInstance();
     final int? rollNo = prefs.getInt(keyLoggedInRollNo);
     final bool? isCr = prefs.getBool(keyIsCrSession);
@@ -87,12 +88,12 @@ class AuthDeviceService {
   }
 
   /// Reference helper for students collection scoped by batch
-  CollectionReference<Map<String, dynamic>> studentsRef(String batchId) {
+  CollectionReference<FirestoreMap> studentsRef(String batchId) {
     return _db.collection('batches').doc(batchId).collection('students');
   }
 
   /// Reference helper for config document scoped by batch
-  DocumentReference<Map<String, dynamic>> configRef(String batchId) {
+  DocumentReference<FirestoreMap> configRef(String batchId) {
     return _db
         .collection('batches')
         .doc(batchId)
@@ -101,14 +102,14 @@ class AuthDeviceService {
   }
 
   /// Stream of students for a batch
-  Stream<QuerySnapshot<Map<String, dynamic>>> getStudentsStream({
+  Stream<QuerySnapshot<FirestoreMap>> getStudentsStream({
     String batchId = AppConfig.defaultBatchId,
   }) {
     return studentsRef(batchId).orderBy('rollNo').snapshots();
   }
 
   /// Stream of all registered batches
-  Stream<QuerySnapshot<Map<String, dynamic>>> getBatchesStream() {
+  Stream<QuerySnapshot<FirestoreMap>> getBatchesStream() {
     return _db.collection('batches').orderBy('name').snapshots();
   }
 
@@ -177,7 +178,7 @@ class AuthDeviceService {
       });
     }
 
-    final Map<String, dynamic> initialConfig = {
+    final FirestoreMap initialConfig = {
       'cr1Email': AppConfig.defaultCr1Email.toLowerCase().trim(),
       'cr1RollNo': AppConfig.defaultCr1RollNo,
       'cr2Email': AppConfig.defaultCr2Email.toLowerCase().trim(),
@@ -210,7 +211,7 @@ class AuthDeviceService {
           batchId == AppConfig.defaultBatchId) {
         for (final doc in rootStudentsSnap.docs) {
           final sRef = studentsRef(batchId).doc(doc.id);
-          final data = Map<String, dynamic>.from(doc.data());
+          final data = FirestoreMap.from(doc.data());
           data['batchId'] = batchId;
           data['isAssistCR'] = data['isAssistCR'] ?? false;
           data['theoryAttended'] = data['theoryAttended'] ?? 0;
@@ -286,7 +287,6 @@ class AuthDeviceService {
   }
 
   /// Deprecated under Option A: Login is no longer hardware-locked.
-  /// Kept as a no-op for backward compatibility until unused references are cleaned up.
   Future<void> verifyAndBindDevice(
     int rollNo, {
     String batchId = AppConfig.defaultBatchId,
@@ -295,7 +295,7 @@ class AuthDeviceService {
   }
 
   /// Helper to load CR email whitelist for a batch
-  Future<Map<String, dynamic>> _loadCrWhitelist(String batchId) async {
+  Future<FirestoreMap> _loadCrWhitelist(String batchId) async {
     DocumentSnapshot configSnap = await configRef(batchId).get();
     if (!configSnap.exists) {
       configSnap = await _db.collection('config').doc('cr_settings').get();
@@ -308,13 +308,15 @@ class AuthDeviceService {
           .toLowerCase()
           .trim(),
       'cr1RollNo':
-          (configData['cr1RollNo'] ?? AppConfig.defaultCr1RollNo) as int,
+          ((configData['cr1RollNo'] ?? AppConfig.defaultCr1RollNo) as num)
+              .toInt(),
       'cr2Email': (configData['cr2Email'] ?? AppConfig.defaultCr2Email)
           .toString()
           .toLowerCase()
           .trim(),
       'cr2RollNo':
-          (configData['cr2RollNo'] ?? AppConfig.defaultCr2RollNo) as int,
+          ((configData['cr2RollNo'] ?? AppConfig.defaultCr2RollNo) as num)
+              .toInt(),
       'codeCr1': AppConfig.defaultCr1Email.toLowerCase().trim(),
       'codeCr2': AppConfig.defaultCr2Email.toLowerCase().trim(),
     };
@@ -325,7 +327,11 @@ class AuthDeviceService {
     String batchId = AppConfig.defaultBatchId,
   }) async {
     try {
-      await _googleSignIn.signOut();
+      // Safe signOut: never fail login if Play Services has no cached account
+      try {
+        await _googleSignIn.signOut();
+      } catch (_) {}
+
       final GoogleSignInAccount? googleUser = await _googleSignIn.signIn();
       if (googleUser == null) {
         throw Exception("Google Sign-In cancelled.");
@@ -333,6 +339,13 @@ class AuthDeviceService {
 
       final GoogleSignInAuthentication googleAuth =
           await googleUser.authentication;
+
+      if (googleAuth.idToken == null && googleAuth.accessToken == null) {
+        throw Exception(
+          "Google authentication token was empty. Check internet/Play Services and try again.",
+        );
+      }
+
       final OAuthCredential credential = GoogleAuthProvider.credential(
         accessToken: googleAuth.accessToken,
         idToken: googleAuth.idToken,
@@ -360,7 +373,7 @@ class AuthDeviceService {
           .limit(1)
           .get();
 
-      DocumentSnapshot<Map<String, dynamic>>? matchedDoc;
+      DocumentSnapshot<FirestoreMap>? matchedDoc;
       if (uidSnap.docs.isNotEmpty) {
         matchedDoc = uidSnap.docs.first;
       } else {
@@ -376,9 +389,10 @@ class AuthDeviceService {
 
       // C. If not yet linked, auto-link whitelisted CRs to their configured Roll No
       if (matchedDoc == null && (isWhitelistedCr1 || isWhitelistedCr2)) {
-        final int crRollNo = (isWhitelistedCr1
-            ? whitelist['cr1RollNo']
-            : whitelist['cr2RollNo']) as int;
+        final int crRollNo = ((isWhitelistedCr1
+                ? whitelist['cr1RollNo']
+                : whitelist['cr2RollNo']) as num)
+            .toInt();
         final crRef = studentsRef(batchId).doc(crRollNo.toString());
         final crSnap = await crRef.get();
         if (crSnap.exists) {
@@ -389,6 +403,7 @@ class AuthDeviceService {
           });
           if (batchId == AppConfig.defaultBatchId) {
             await _db.collection('students').doc(crRollNo.toString()).set({
+              'rollNo': crRollNo,
               'googleUid': user.uid,
               'googleEmail': email,
               'isCR': true,
@@ -408,9 +423,10 @@ class AuthDeviceService {
 
       // E. Already linked user -> sync fields & enter Dashboard
       final StudentProfileMap studentData =
-          Map<String, dynamic>.from(matchedDoc.data()!);
-      final int rollNo =
-          (studentData['rollNo'] ?? int.tryParse(matchedDoc.id) ?? 0) as int;
+          FirestoreMap.from(matchedDoc.data()!);
+      final int rollNo = (studentData['rollNo'] as num?)?.toInt() ??
+          int.tryParse(matchedDoc.id) ??
+          0;
       studentData['rollNo'] = rollNo;
 
       final bool isLeader = (studentData['isCR'] == true) ||
@@ -418,8 +434,7 @@ class AuthDeviceService {
           isWhitelistedCr1 ||
           isWhitelistedCr2;
 
-      // Ensure googleUid / googleEmail / isCR are synced
-      final Map<String, dynamic> syncPatch = {};
+      final FirestoreMap syncPatch = {};
       if (studentData['googleUid'] != user.uid) {
         syncPatch['googleUid'] = user.uid;
         studentData['googleUid'] = user.uid;
@@ -436,10 +451,10 @@ class AuthDeviceService {
       if (syncPatch.isNotEmpty) {
         await matchedDoc.reference.update(syncPatch);
         if (batchId == AppConfig.defaultBatchId) {
-          await _db
-              .collection('students')
-              .doc(rollNo.toString())
-              .set(syncPatch, SetOptions(merge: true));
+          await _db.collection('students').doc(rollNo.toString()).set(
+            {...syncPatch, 'rollNo': rollNo},
+            SetOptions(merge: true),
+          );
         }
       }
 
@@ -487,8 +502,9 @@ class AuthDeviceService {
         .limit(1)
         .get();
     if (alreadyLinked.docs.isNotEmpty) {
-      final existingRoll = alreadyLinked.docs.first.data()['rollNo'];
-      if (existingRoll != rollNo) {
+      final existingRoll =
+          (alreadyLinked.docs.first.data()['rollNo'] as num?)?.toInt();
+      if (existingRoll != null && existingRoll != rollNo) {
         throw Exception(
           "This Google account is already linked to Roll No $existingRoll.",
         );
@@ -506,8 +522,11 @@ class AuthDeviceService {
         throw Exception("Student Roll No $rollNo not found in selected batch.");
       }
 
-      final data = Map<String, dynamic>.from(studentSnap.data()!);
-      final String actualPrn = (data['prn'] ?? '').toString().trim();
+      final data = FirestoreMap.from(studentSnap.data()!);
+      final String actualPrn =
+          (data['prn'] ?? '').toString().replaceAll(' ', '').toUpperCase();
+      final String cleanEnteredPrn =
+          enteredPrn.replaceAll(' ', '').toUpperCase();
       final String? existingUid = data['googleUid'] as String?;
 
       if (existingUid != null &&
@@ -518,13 +537,14 @@ class AuthDeviceService {
         );
       }
 
-      if (enteredPrn.trim() != actualPrn) {
+      if (cleanEnteredPrn != actualPrn) {
         throw Exception(
-          "Invalid PRN! Enter your exact 10-digit College PRN to verify Roll No $rollNo.",
+          "Invalid PRN! Enter your exact College PRN to verify Roll No $rollNo.",
         );
       }
 
       final patch = {
+        'rollNo': rollNo,
         'googleUid': firebaseUser.uid,
         'googleEmail': email,
       };
@@ -534,6 +554,7 @@ class AuthDeviceService {
         transaction.set(rootStudentRef, patch, SetOptions(merge: true));
       }
 
+      data['rollNo'] = rollNo;
       data['googleUid'] = firebaseUser.uid;
       data['googleEmail'] = email;
       updatedStudentData = data;
@@ -552,7 +573,6 @@ class AuthDeviceService {
   }
 
   /// 5. CR Power: Unlink a Student's Google Account (and clean up any legacy device lock)
-  /// Keeps `resetStudentDeviceLock` name for seamless compatibility with CR Settings modal.
   Future<void> resetStudentDeviceLock(
     int rollNo, {
     String batchId = AppConfig.defaultBatchId,
@@ -566,10 +586,11 @@ class AuthDeviceService {
     }
     if (!studentSnap.exists) return;
 
-    final data = studentSnap.data() as Map<String, dynamic>;
+    final data = studentSnap.data() as FirestoreMap;
     final String? oldDeviceId = data['boundDeviceId'] as String?;
 
     final clearPatch = {
+      'rollNo': rollNo,
       'boundDeviceId': null,
       'googleUid': null,
       'googleEmail': null,
@@ -658,7 +679,7 @@ class AuthDeviceService {
       throw Exception("Student Roll No $rollNo not found.");
     }
 
-    final data = sSnap.data() as Map<String, dynamic>;
+    final data = sSnap.data() as FirestoreMap;
     final String? boundDeviceId = data['boundDeviceId'] as String?;
 
     final WriteBatch batch = _db.batch();
@@ -688,7 +709,7 @@ class AuthDeviceService {
   }) async {
     final WriteBatch batch = _db.batch();
 
-    final Map<String, dynamic> settingsData = {
+    final FirestoreMap settingsData = {
       'cr1Email': newCr1Email.toLowerCase().trim(),
       'cr1RollNo': newCr1RollNo,
       'cr2Email': newCr2Email.toLowerCase().trim(),
@@ -708,7 +729,10 @@ class AuthDeviceService {
 
     final allStudents = await studentsRef(batchId).get();
     for (final doc in allStudents.docs) {
-      final int rNo = (doc.data()['rollNo'] ?? 0) as int;
+      final int rNo =
+          (doc.data()['rollNo'] as num?)?.toInt() ?? int.tryParse(doc.id) ?? 0;
+      if (rNo <= 0) continue;
+
       final bool isCr = (rNo == newCr1RollNo || rNo == newCr2RollNo);
       final bool isAssistCr =
           (rNo == newAssistCr1RollNo || rNo == newAssistCr2RollNo);
@@ -722,6 +746,7 @@ class AuthDeviceService {
         batch.set(
           rootDocRef,
           {
+            'rollNo': rNo,
             'isCR': isCr,
             'isAssistCR': isAssistCr,
           },

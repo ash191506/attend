@@ -8,11 +8,11 @@ class AttendanceService {
   final AuthDeviceService _authDeviceService = AuthDeviceService();
   final GeofenceService _geofenceService = GeofenceService();
 
-  CollectionReference<Map<String, dynamic>> _pollsRef(String batchId) {
+  CollectionReference<FirestoreMap> _pollsRef(String batchId) {
     return _db.collection('batches').doc(batchId).collection('polls');
   }
 
-  CollectionReference<Map<String, dynamic>> _studentsRef(String batchId) {
+  CollectionReference<FirestoreMap> _studentsRef(String batchId) {
     return _db.collection('batches').doc(batchId).collection('students');
   }
 
@@ -27,9 +27,8 @@ class AttendanceService {
     String batchId = AppConfig.defaultBatchId,
   }) async {
     // Ensure no other active poll is running in this batch before starting a new one
-    final activePolls = await _pollsRef(batchId)
-        .where('isActive', isEqualTo: true)
-        .get();
+    final activePolls =
+        await _pollsRef(batchId).where('isActive', isEqualTo: true).get();
 
     for (final doc in activePolls.docs) {
       await finalizeLivePoll(doc.id, batchId: batchId);
@@ -54,7 +53,9 @@ class AttendanceService {
     final studentsSnap = await _studentsRef(batchId).get();
     if (studentsSnap.docs.isNotEmpty) {
       for (final doc in studentsSnap.docs) {
-        final rNo = (doc.data()['rollNo'] ?? 0) as int;
+        final rNo = (doc.data()['rollNo'] as num?)?.toInt() ??
+            int.tryParse(doc.id) ??
+            0;
         if (rNo > 0) {
           attendanceMap[rNo.toString()] = (rNo == hostCrRollNo);
         }
@@ -66,13 +67,14 @@ class AttendanceService {
     }
 
     final DocumentReference pollRef = _pollsRef(batchId).doc();
-    final Map<String, dynamic> pollData = {
+    final FirestoreMap pollData = {
       'pollId': pollRef.id,
       'lectureName': lectureName.trim(),
       'lectureType': lectureType,
       'mode': 'auto_poll',
       'isActive': true,
       'isFinalized': false,
+      'isFinalizing': false,
       'geofenceEnabled': geofenceEnabled,
       'hostCrRollNo': hostCrRollNo,
       'hostCrName': hostCrName,
@@ -112,16 +114,20 @@ class AttendanceService {
       throw Exception("Poll no longer exists.");
     }
 
-    final pollData = pollSnap.data() as Map<String, dynamic>;
-    final bool isActive = pollData['isActive'] ?? false;
-    final Timestamp expiresAtTs = pollData['expiresAt'] as Timestamp;
+    final pollData = pollSnap.data() as FirestoreMap;
+    final bool isActive = pollData['isActive'] == true;
+    final Timestamp? expiresAtTs = pollData['expiresAt'] as Timestamp?;
+    // Allow 5-minute tolerance for student phone clock drift; CR controls isActive
+    final bool hardExpired = expiresAtTs != null &&
+        DateTime.now()
+            .isAfter(expiresAtTs.toDate().add(const Duration(minutes: 5)));
 
-    if (!isActive || DateTime.now().isAfter(expiresAtTs.toDate())) {
+    if (!isActive || hardExpired) {
       throw Exception("Time expired! This attendance poll has already closed.");
     }
 
-    final Map<String, dynamic> attendanceMap =
-        Map<String, dynamic>.from(pollData['attendanceMap'] ?? {});
+    final FirestoreMap attendanceMap =
+        FirestoreMap.from(pollData['attendanceMap'] ?? {});
     if (attendanceMap[studentRollNo.toString()] == true) {
       return; // Already marked present
     }
@@ -147,17 +153,15 @@ class AttendanceService {
           throw Exception("Poll no longer exists.");
         }
 
-        final freshData = freshSnap.data() as Map<String, dynamic>;
-        final bool isFreshActive = freshData['isActive'] ?? false;
-        final Timestamp freshExpiresAt = freshData['expiresAt'] as Timestamp;
-
-        if (!isFreshActive || DateTime.now().isAfter(freshExpiresAt.toDate())) {
+        final freshData = freshSnap.data() as FirestoreMap;
+        final bool isFreshActive = freshData['isActive'] == true;
+        if (!isFreshActive) {
           throw Exception(
               "Time expired! This attendance poll has already closed.");
         }
 
         final freshAttendanceMap =
-            Map<String, dynamic>.from(freshData['attendanceMap'] ?? {});
+            FirestoreMap.from(freshData['attendanceMap'] ?? {});
         if (freshAttendanceMap[studentRollNo.toString()] == true) {
           return; // Already marked present
         }
@@ -170,7 +174,6 @@ class AttendanceService {
           );
         }
 
-        // Direct atomic update on nested field path & arrayUnion
         final updateMap = {
           'attendanceMap.$studentRollNo': true,
           'usedDeviceIds': FieldValue.arrayUnion([deviceId]),
@@ -178,9 +181,11 @@ class AttendanceService {
 
         await pollRef.update(updateMap);
 
-        if (batchId == AppConfig.defaultBatchId) {
+        final rootPollRef = _db.collection('polls').doc(pollId);
+        if (batchId == AppConfig.defaultBatchId &&
+            pollRef.path != rootPollRef.path) {
           try {
-            await _db.collection('polls').doc(pollId).update(updateMap);
+            await rootPollRef.update(updateMap);
           } catch (_) {}
         }
 
@@ -191,14 +196,14 @@ class AttendanceService {
             "Connection contention error while marking attendance (${fe.code}). Please try again.",
           );
         }
-        await Future.delayed(Duration(milliseconds: 150 * attempts));
+        await Future.delayed(Duration(milliseconds: 200 * attempts));
       } catch (e) {
         rethrow;
       }
     }
   }
 
-  /// 3. Finalize Live Poll (Closes Poll & Updates Cumulative Student Stats)
+  /// 3. Finalize Live Poll (Transaction-Locked — Impossible to Double-Count)
   Future<void> finalizeLivePoll(
     String pollId, {
     String batchId = AppConfig.defaultBatchId,
@@ -211,86 +216,113 @@ class AttendanceService {
     }
     if (!pSnap.exists) return;
 
-    final pollData = pSnap.data() as Map<String, dynamic>;
-    final bool alreadyFinalized = pollData['isFinalized'] ?? false;
-    if (alreadyFinalized) {
-      await pollRef.update({'isActive': false});
-      if (batchId == AppConfig.defaultBatchId) {
-        try {
-          await _db.collection('polls').doc(pollId).update({'isActive': false});
-        } catch (_) {}
+    // Atomic lock so two phones can NEVER finalize the same poll simultaneously
+    FirestoreMap? lockedPollData;
+    final bool acquiredLock = await _db.runTransaction<bool>((tx) async {
+      final snap = await tx.get(pollRef);
+      if (!snap.exists) return false;
+      final data = snap.data() as FirestoreMap;
+      if (data['isFinalized'] == true || data['isFinalizing'] == true) {
+        if (data['isActive'] == true) {
+          tx.update(pollRef, {'isActive': false});
+        }
+        return false;
       }
-      return;
-    }
+      lockedPollData = FirestoreMap.from(data);
+      tx.update(pollRef, {'isFinalizing': true, 'isActive': false});
+      return true;
+    });
 
-    final String lectureType = (pollData['lectureType'] ?? 'Theory').toString();
-    final bool isPractical = (lectureType == 'Practical');
-    final Map<String, dynamic> attendanceMap =
-        Map<String, dynamic>.from(pollData['attendanceMap'] ?? {});
+    if (!acquiredLock || lockedPollData == null) return;
 
-    // Fetch all student docs in this batch
-    final studentsSnap = await _studentsRef(batchId).get();
-    final List<QueryDocumentSnapshot<Map<String, dynamic>>> studentDocs =
-        studentsSnap.docs.isNotEmpty
-            ? studentsSnap.docs
-            : (batchId == AppConfig.defaultBatchId
-                ? (await _db.collection('students').get()).docs
-                : []);
+    try {
+      final pollData = lockedPollData!;
+      final String lectureType =
+          (pollData['lectureType'] ?? 'Theory').toString();
+      final bool isPractical = (lectureType == 'Practical');
+      final FirestoreMap attendanceMap =
+          FirestoreMap.from(pollData['attendanceMap'] ?? {});
 
-    final WriteBatch batch = _db.batch();
+      final studentsSnap = await _studentsRef(batchId).get();
+      final List<QueryDocumentSnapshot<FirestoreMap>> studentDocs =
+          studentsSnap.docs.isNotEmpty
+              ? studentsSnap.docs
+              : (batchId == AppConfig.defaultBatchId
+                  ? (await _db.collection('students').get()).docs
+                  : []);
 
-    for (final sDoc in studentDocs) {
-      final sData = sDoc.data();
-      final int rollNo = (sData['rollNo'] ?? int.tryParse(sDoc.id) ?? 0) as int;
-      if (rollNo <= 0) continue;
+      final WriteBatch batch = _db.batch();
 
-      final int currentHeld = (sData['totalLecturesHeld'] ?? 0) as int;
-      final int currentAttended = (sData['lecturesAttended'] ?? 0) as int;
-      final int currentTheoryHeld = (sData['theoryHeld'] ?? 0) as int;
-      final int currentTheoryAttended = (sData['theoryAttended'] ?? 0) as int;
-      final int currentPracticalHeld = (sData['practicalHeld'] ?? 0) as int;
-      final int currentPracticalAttended =
-          (sData['practicalAttended'] ?? 0) as int;
+      for (final sDoc in studentDocs) {
+        final sData = sDoc.data();
+        final int rollNo =
+            (sData['rollNo'] as num?)?.toInt() ?? int.tryParse(sDoc.id) ?? 0;
+        if (rollNo <= 0) continue;
 
-      final bool isPresent = attendanceMap[rollNo.toString()] == true;
+        final int currentHeld =
+            (sData['totalLecturesHeld'] as num?)?.toInt() ?? 0;
+        final int currentAttended =
+            (sData['lecturesAttended'] as num?)?.toInt() ?? 0;
+        final int currentTheoryHeld =
+            (sData['theoryHeld'] as num?)?.toInt() ?? 0;
+        final int currentTheoryAttended =
+            (sData['theoryAttended'] as num?)?.toInt() ?? 0;
+        final int currentPracticalHeld =
+            (sData['practicalHeld'] as num?)?.toInt() ?? 0;
+        final int currentPracticalAttended =
+            (sData['practicalAttended'] as num?)?.toInt() ?? 0;
 
-      final Map<String, dynamic> updateFields = {
-        'totalLecturesHeld': currentHeld + 1,
-        'lecturesAttended': isPresent ? currentAttended + 1 : currentAttended,
+        final bool isPresent = attendanceMap[rollNo.toString()] == true;
+
+        final FirestoreMap updateFields = {
+          'rollNo': rollNo,
+          'totalLecturesHeld': currentHeld + 1,
+          'lecturesAttended': isPresent ? currentAttended + 1 : currentAttended,
+        };
+
+        if (isPractical) {
+          updateFields['practicalHeld'] = currentPracticalHeld + 1;
+          updateFields['practicalAttended'] = isPresent
+              ? currentPracticalAttended + 1
+              : currentPracticalAttended;
+        } else {
+          updateFields['theoryHeld'] = currentTheoryHeld + 1;
+          updateFields['theoryAttended'] =
+              isPresent ? currentTheoryAttended + 1 : currentTheoryAttended;
+        }
+
+        batch.update(sDoc.reference, updateFields);
+
+        if (batchId == AppConfig.defaultBatchId) {
+          final rootRef = _db.collection('students').doc(rollNo.toString());
+          batch.set(rootRef, updateFields, SetOptions(merge: true));
+        }
+      }
+
+      final FirestoreMap pollFinalizedData = {
+        'isActive': false,
+        'isFinalized': true,
+        'isFinalizing': false,
+        'finalizedAt': FieldValue.serverTimestamp(),
       };
 
-      if (isPractical) {
-        updateFields['practicalHeld'] = currentPracticalHeld + 1;
-        updateFields['practicalAttended'] = isPresent
-            ? currentPracticalAttended + 1
-            : currentPracticalAttended;
-      } else {
-        updateFields['theoryHeld'] = currentTheoryHeld + 1;
-        updateFields['theoryAttended'] =
-            isPresent ? currentTheoryAttended + 1 : currentTheoryAttended;
-      }
+      batch.update(pollRef, pollFinalizedData);
 
-      batch.update(sDoc.reference, updateFields);
-
-      if (batchId == AppConfig.defaultBatchId) {
-        final rootRef = _db.collection('students').doc(rollNo.toString());
-        batch.set(rootRef, updateFields, SetOptions(merge: true));
-      }
-    }
-
-    final Map<String, dynamic> pollFinalizedData = {
-      'isActive': false,
-      'isFinalized': true,
-      'finalizedAt': FieldValue.serverTimestamp(),
-    };
-
-    batch.update(pollRef, pollFinalizedData);
-    if (batchId == AppConfig.defaultBatchId) {
       final rootPollRef = _db.collection('polls').doc(pollId);
-      batch.update(rootPollRef, pollFinalizedData);
-    }
+      if (batchId == AppConfig.defaultBatchId &&
+          pollRef.path != rootPollRef.path) {
+        final rootPollSnap = await rootPollRef.get();
+        if (rootPollSnap.exists) {
+          batch.update(rootPollRef, pollFinalizedData);
+        }
+      }
 
-    await batch.commit();
+      await batch.commit();
+    } catch (e) {
+      // Release lock if batch failed so CR can retry
+      await pollRef.update({'isFinalizing': false});
+      rethrow;
+    }
   }
 
   /// 4. Save Manual Roll Call Attendance (Mode 2)
@@ -312,9 +344,8 @@ class AttendanceService {
       stringKeyMap[entry.key.toString()] = entry.value;
     }
 
-    // Fetch student records for batch
     final studentsSnap = await _studentsRef(batchId).get();
-    final List<QueryDocumentSnapshot<Map<String, dynamic>>> studentDocs =
+    final List<QueryDocumentSnapshot<FirestoreMap>> studentDocs =
         studentsSnap.docs.isNotEmpty
             ? studentsSnap.docs
             : (batchId == AppConfig.defaultBatchId
@@ -325,29 +356,34 @@ class AttendanceService {
 
     for (final sDoc in studentDocs) {
       final sData = sDoc.data();
-      final int rollNo = (sData['rollNo'] ?? int.tryParse(sDoc.id) ?? 0) as int;
+      final int rollNo =
+          (sData['rollNo'] as num?)?.toInt() ?? int.tryParse(sDoc.id) ?? 0;
       if (rollNo <= 0) continue;
 
-      final int currentHeld = (sData['totalLecturesHeld'] ?? 0) as int;
-      final int currentAttended = (sData['lecturesAttended'] ?? 0) as int;
-      final int currentTheoryHeld = (sData['theoryHeld'] ?? 0) as int;
-      final int currentTheoryAttended = (sData['theoryAttended'] ?? 0) as int;
-      final int currentPracticalHeld = (sData['practicalHeld'] ?? 0) as int;
+      final int currentHeld =
+          (sData['totalLecturesHeld'] as num?)?.toInt() ?? 0;
+      final int currentAttended =
+          (sData['lecturesAttended'] as num?)?.toInt() ?? 0;
+      final int currentTheoryHeld = (sData['theoryHeld'] as num?)?.toInt() ?? 0;
+      final int currentTheoryAttended =
+          (sData['theoryAttended'] as num?)?.toInt() ?? 0;
+      final int currentPracticalHeld =
+          (sData['practicalHeld'] as num?)?.toInt() ?? 0;
       final int currentPracticalAttended =
-          (sData['practicalAttended'] ?? 0) as int;
+          (sData['practicalAttended'] as num?)?.toInt() ?? 0;
 
       final bool isPresent = stringKeyMap[rollNo.toString()] == true;
 
-      final Map<String, dynamic> updateFields = {
+      final FirestoreMap updateFields = {
+        'rollNo': rollNo,
         'totalLecturesHeld': currentHeld + 1,
         'lecturesAttended': isPresent ? currentAttended + 1 : currentAttended,
       };
 
       if (isPractical) {
         updateFields['practicalHeld'] = currentPracticalHeld + 1;
-        updateFields['practicalAttended'] = isPresent
-            ? currentPracticalAttended + 1
-            : currentPracticalAttended;
+        updateFields['practicalAttended'] =
+            isPresent ? currentPracticalAttended + 1 : currentPracticalAttended;
       } else {
         updateFields['theoryHeld'] = currentTheoryHeld + 1;
         updateFields['theoryAttended'] =
@@ -362,7 +398,7 @@ class AttendanceService {
       }
     }
 
-    final Map<String, dynamic> pollData = {
+    final FirestoreMap pollData = {
       'pollId': pollRef.id,
       'lectureName': lectureName.trim(),
       'lectureType': lectureType,
@@ -391,7 +427,6 @@ class AttendanceService {
   }
 
   /// 5. Post-Poll Override: Toggle any student between Present & Absent
-  /// Automatically recalculates their cumulative total & Theory/Practical attendance
   Future<void> toggleStudentAttendanceOverride({
     required String pollId,
     required int rollNo,
@@ -399,8 +434,7 @@ class AttendanceService {
     String batchId = AppConfig.defaultBatchId,
   }) async {
     DocumentReference pollRef = _pollsRef(batchId).doc(pollId);
-    DocumentReference studentRef =
-        _studentsRef(batchId).doc(rollNo.toString());
+    DocumentReference studentRef = _studentsRef(batchId).doc(rollNo.toString());
 
     DocumentSnapshot pollSnap = await pollRef.get();
     if (!pollSnap.exists && batchId == AppConfig.defaultBatchId) {
@@ -417,39 +451,43 @@ class AttendanceService {
 
     if (!pollSnap.exists || !studentSnap.exists) return;
 
-    final pollData = pollSnap.data() as Map<String, dynamic>;
-    final Map<String, dynamic> attendanceMap =
-        Map<String, dynamic>.from(pollData['attendanceMap'] ?? {});
+    final pollData = pollSnap.data() as FirestoreMap;
+    final FirestoreMap attendanceMap =
+        FirestoreMap.from(pollData['attendanceMap'] ?? {});
     final bool oldStatus = attendanceMap[rollNo.toString()] == true;
 
-    if (oldStatus == newPresentStatus) return; // No change needed
+    if (oldStatus == newPresentStatus) return;
 
-    final bool isFinalized = pollData['isFinalized'] ?? false;
+    final bool isFinalized = pollData['isFinalized'] == true;
     final String lectureType = (pollData['lectureType'] ?? 'Theory').toString();
     final bool isPractical = (lectureType == 'Practical');
 
     final WriteBatch batch = _db.batch();
 
-    // Update poll document's attendanceMap
     batch.update(pollRef, {
       'attendanceMap.${rollNo.toString()}': newPresentStatus,
     });
-    if (batchId == AppConfig.defaultBatchId) {
-      final rootPollRef = _db.collection('polls').doc(pollId);
-      batch.update(rootPollRef, {
-        'attendanceMap.${rollNo.toString()}': newPresentStatus,
-      });
+
+    final rootPollRef = _db.collection('polls').doc(pollId);
+    if (batchId == AppConfig.defaultBatchId &&
+        pollRef.path != rootPollRef.path) {
+      final rootPollSnap = await rootPollRef.get();
+      if (rootPollSnap.exists) {
+        batch.update(rootPollRef, {
+          'attendanceMap.${rollNo.toString()}': newPresentStatus,
+        });
+      }
     }
 
-    // If poll was finalized, adjust student counters
     if (isFinalized) {
-      final sData = studentSnap.data() as Map<String, dynamic>;
-      int attended = (sData['lecturesAttended'] ?? 0) as int;
-      final int held = (sData['totalLecturesHeld'] ?? 0) as int;
-      int theoryAttended = (sData['theoryAttended'] ?? 0) as int;
-      final int theoryHeld = (sData['theoryHeld'] ?? 0) as int;
-      int practicalAttended = (sData['practicalAttended'] ?? 0) as int;
-      final int practicalHeld = (sData['practicalHeld'] ?? 0) as int;
+      final sData = studentSnap.data() as FirestoreMap;
+      int attended = (sData['lecturesAttended'] as num?)?.toInt() ?? 0;
+      final int held = (sData['totalLecturesHeld'] as num?)?.toInt() ?? 0;
+      int theoryAttended = (sData['theoryAttended'] as num?)?.toInt() ?? 0;
+      final int theoryHeld = (sData['theoryHeld'] as num?)?.toInt() ?? 0;
+      int practicalAttended =
+          (sData['practicalAttended'] as num?)?.toInt() ?? 0;
+      final int practicalHeld = (sData['practicalHeld'] as num?)?.toInt() ?? 0;
 
       if (newPresentStatus) {
         attended = (attended + 1).clamp(0, held);
@@ -457,7 +495,8 @@ class AttendanceService {
         attended = (attended - 1).clamp(0, held);
       }
 
-      final Map<String, dynamic> studentUpdates = {
+      final FirestoreMap studentUpdates = {
+        'rollNo': rollNo,
         'lecturesAttended': attended,
       };
 
@@ -480,7 +519,8 @@ class AttendanceService {
       batch.update(studentRef, studentUpdates);
 
       if (batchId == AppConfig.defaultBatchId) {
-        final rootStudentRef = _db.collection('students').doc(rollNo.toString());
+        final rootStudentRef =
+            _db.collection('students').doc(rollNo.toString());
         batch.set(rootStudentRef, studentUpdates, SetOptions(merge: true));
       }
     }
@@ -501,18 +541,18 @@ class AttendanceService {
     }
     if (!pollSnap.exists) return;
 
-    final pollData = pollSnap.data() as Map<String, dynamic>;
-    final bool isFinalized = (pollData['isFinalized'] ?? false) as bool;
+    final pollData = pollSnap.data() as FirestoreMap;
+    final bool isFinalized = pollData['isFinalized'] == true;
     final String lectureType = (pollData['lectureType'] ?? 'Theory').toString();
     final bool isPractical = (lectureType == 'Practical');
-    final Map<String, dynamic> attendanceMap =
-        Map<String, dynamic>.from(pollData['attendanceMap'] ?? {});
+    final FirestoreMap attendanceMap =
+        FirestoreMap.from(pollData['attendanceMap'] ?? {});
 
     final WriteBatch batch = _db.batch();
 
     if (isFinalized) {
       final studentsSnap = await _studentsRef(batchId).get();
-      final List<QueryDocumentSnapshot<Map<String, dynamic>>> studentDocs =
+      final List<QueryDocumentSnapshot<FirestoreMap>> studentDocs =
           studentsSnap.docs.isNotEmpty
               ? studentsSnap.docs
               : (batchId == AppConfig.defaultBatchId
@@ -521,16 +561,22 @@ class AttendanceService {
 
       for (final sDoc in studentDocs) {
         final sData = sDoc.data();
-        final int rollNo = (sData['rollNo'] ?? int.tryParse(sDoc.id) ?? 0) as int;
+        final int rollNo =
+            (sData['rollNo'] as num?)?.toInt() ?? int.tryParse(sDoc.id) ?? 0;
         if (rollNo <= 0) continue;
 
-        final int currentHeld = (sData['totalLecturesHeld'] ?? 0) as int;
-        final int currentAttended = (sData['lecturesAttended'] ?? 0) as int;
-        final int currentTheoryHeld = (sData['theoryHeld'] ?? 0) as int;
-        final int currentTheoryAttended = (sData['theoryAttended'] ?? 0) as int;
-        final int currentPracticalHeld = (sData['practicalHeld'] ?? 0) as int;
+        final int currentHeld =
+            (sData['totalLecturesHeld'] as num?)?.toInt() ?? 0;
+        final int currentAttended =
+            (sData['lecturesAttended'] as num?)?.toInt() ?? 0;
+        final int currentTheoryHeld =
+            (sData['theoryHeld'] as num?)?.toInt() ?? 0;
+        final int currentTheoryAttended =
+            (sData['theoryAttended'] as num?)?.toInt() ?? 0;
+        final int currentPracticalHeld =
+            (sData['practicalHeld'] as num?)?.toInt() ?? 0;
         final int currentPracticalAttended =
-            (sData['practicalAttended'] ?? 0) as int;
+            (sData['practicalAttended'] as num?)?.toInt() ?? 0;
 
         final bool wasPresent = attendanceMap[rollNo.toString()] == true;
 
@@ -539,7 +585,8 @@ class AttendanceService {
             ? (currentAttended - 1).clamp(0, newHeld)
             : currentAttended.clamp(0, newHeld);
 
-        final Map<String, dynamic> updates = {
+        final FirestoreMap updates = {
+          'rollNo': rollNo,
           'totalLecturesHeld': newHeld,
           'lecturesAttended': newAttended,
         };
@@ -571,8 +618,10 @@ class AttendanceService {
     }
 
     batch.delete(pollRef);
-    if (batchId == AppConfig.defaultBatchId) {
-      batch.delete(_db.collection('polls').doc(pollId));
+    final rootPollRef = _db.collection('polls').doc(pollId);
+    if (batchId == AppConfig.defaultBatchId &&
+        pollRef.path != rootPollRef.path) {
+      batch.delete(rootPollRef);
     }
 
     await batch.commit();
@@ -589,7 +638,7 @@ class AttendanceService {
     String batchId = AppConfig.defaultBatchId,
   }) async {
     final studentsSnap = await _studentsRef(batchId).get();
-    final List<QueryDocumentSnapshot<Map<String, dynamic>>> studentDocs =
+    final List<QueryDocumentSnapshot<FirestoreMap>> studentDocs =
         studentsSnap.docs.isNotEmpty
             ? studentsSnap.docs
             : (batchId == AppConfig.defaultBatchId
@@ -600,19 +649,22 @@ class AttendanceService {
 
     for (final sDoc in studentDocs) {
       final sData = sDoc.data();
-      final int rollNo = (sData['rollNo'] ?? int.tryParse(sDoc.id) ?? 0) as int;
+      final int rollNo =
+          (sData['rollNo'] as num?)?.toInt() ?? int.tryParse(sDoc.id) ?? 0;
       if (rollNo <= 0) continue;
 
       final int attended =
           (studentAttendedMap[rollNo] ?? 0).clamp(0, totalLecturesHeld);
 
-      final Map<String, dynamic> updates = {
+      final FirestoreMap updates = {
+        'rollNo': rollNo,
         'totalLecturesHeld': totalLecturesHeld,
         'lecturesAttended': attended,
       };
 
       if (theoryHeld != null) {
-        final int currentTheoryAtt = (sData['theoryAttended'] ?? 0) as int;
+        final int currentTheoryAtt =
+            (sData['theoryAttended'] as num?)?.toInt() ?? 0;
         final int tAtt = (studentTheoryMap?[rollNo] ?? currentTheoryAtt)
             .clamp(0, theoryHeld);
         updates['theoryHeld'] = theoryHeld;
@@ -620,7 +672,8 @@ class AttendanceService {
       }
 
       if (practicalHeld != null) {
-        final int currentPracticalAtt = (sData['practicalAttended'] ?? 0) as int;
+        final int currentPracticalAtt =
+            (sData['practicalAttended'] as num?)?.toInt() ?? 0;
         final int pAtt = (studentPracticalMap?[rollNo] ?? currentPracticalAtt)
             .clamp(0, practicalHeld);
         updates['practicalHeld'] = practicalHeld;
@@ -637,9 +690,8 @@ class AttendanceService {
 
     await batch.commit();
 
-    // Also persist baseline targets in config/cr_settings
     try {
-      final Map<String, dynamic> configUpdates = {
+      final FirestoreMap configUpdates = {
         'totalLecturesHeld': totalLecturesHeld,
         if (theoryHeld != null) 'theoryHeld': theoryHeld,
         if (practicalHeld != null) 'practicalHeld': practicalHeld,
@@ -668,7 +720,7 @@ class AttendanceService {
   }) async {
     final int effectiveTotal =
         totalLecturesHeld ?? (theoryHeld + practicalHeld);
-    final Map<String, dynamic> configUpdates = {
+    final FirestoreMap configUpdates = {
       'theoryHeld': theoryHeld,
       'practicalHeld': practicalHeld,
       'totalLecturesHeld': effectiveTotal,
@@ -690,7 +742,7 @@ class AttendanceService {
     } catch (_) {}
 
     final studentsSnap = await _studentsRef(batchId).get();
-    final List<QueryDocumentSnapshot<Map<String, dynamic>>> studentDocs =
+    final List<QueryDocumentSnapshot<FirestoreMap>> studentDocs =
         studentsSnap.docs.isNotEmpty
             ? studentsSnap.docs
             : (batchId == AppConfig.defaultBatchId
@@ -700,14 +752,18 @@ class AttendanceService {
     final WriteBatch batch = _db.batch();
     for (final sDoc in studentDocs) {
       final sData = sDoc.data();
-      final int rollNo = (sData['rollNo'] ?? int.tryParse(sDoc.id) ?? 0) as int;
+      final int rollNo =
+          (sData['rollNo'] as num?)?.toInt() ?? int.tryParse(sDoc.id) ?? 0;
       if (rollNo <= 0) continue;
 
-      final int curLecturesAtt = (sData['lecturesAttended'] ?? 0) as int;
-      final int curTheoryAtt = (sData['theoryAttended'] ?? 0) as int;
-      final int curPracticalAtt = (sData['practicalAttended'] ?? 0) as int;
+      final int curLecturesAtt =
+          (sData['lecturesAttended'] as num?)?.toInt() ?? 0;
+      final int curTheoryAtt = (sData['theoryAttended'] as num?)?.toInt() ?? 0;
+      final int curPracticalAtt =
+          (sData['practicalAttended'] as num?)?.toInt() ?? 0;
 
-      final Map<String, dynamic> updates = {
+      final FirestoreMap updates = {
+        'rollNo': rollNo,
         'totalLecturesHeld': effectiveTotal,
         'theoryHeld': theoryHeld,
         'practicalHeld': practicalHeld,

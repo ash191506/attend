@@ -1,4 +1,4 @@
-﻿name: gcop_pharmd_attendance
+name: gcop_pharmd_attendance
 description: First Year Pharm D (A.Y. 2026-27) Attendance App - Govt College of Pharmacy, Chh. Sambhajinagar.
 publish_to: 'none'
 version: 1.0.0+1
@@ -22,7 +22,6 @@ dependencies:
   android_id: ^0.5.2+1
 
   # UI, Gauges, Export & Sharing
-  syncfusion_flutter_gauges: ^27.1.58
   screenshot: ^3.0.0
   share_plus: ^10.1.0
   path_provider: ^2.1.4
@@ -35,6 +34,7 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^4.0.0
+  flutter_launcher_icons: ^0.9.3
 
 flutter:
   uses-material-design: true

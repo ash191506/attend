@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import '../config/app_config.dart';
@@ -6,6 +7,7 @@ import '../models/batch_model.dart';
 import '../models/student_model.dart';
 import '../services/attendance_service.dart';
 import '../services/auth_device_service.dart';
+import '../widgets/expressive_loader.dart';
 
 class CrSettingsModal extends StatefulWidget {
   final String batchId;
@@ -30,7 +32,15 @@ class _CrSettingsModalState extends State<CrSettingsModal>
 
   late String _activeBatchId;
 
-  // Tab: CR Access & Whitelist (All 6 Leadership Fields - Requirement 4)
+  // Single shared live listener across all tabs (fixes Accounts tab buffering!)
+  StreamSubscription<QuerySnapshot<FirestoreMap>>? _studentsSub;
+  StreamSubscription<QuerySnapshot<FirestoreMap>>? _batchesSub;
+  List<FirestoreMap> _rawStudents = [];
+  List<StudentModel> _students = [];
+  List<BatchModel> _batches = [];
+  bool _studentsLoaded = false;
+
+  // Tab: CR Access & Whitelist
   final TextEditingController _cr1EmailCtrl = TextEditingController();
   final TextEditingController _cr2EmailCtrl = TextEditingController();
   int _cr1RollNo = AppConfig.defaultCr1RollNo;
@@ -45,8 +55,7 @@ class _CrSettingsModalState extends State<CrSettingsModal>
   bool _isCreatingBatch = false;
 
   // Tab: Backfill Past Attendance & Lecture Totals
-  final TextEditingController _totalHeldCtrl =
-      TextEditingController(text: "0");
+  final TextEditingController _totalHeldCtrl = TextEditingController(text: "0");
   final TextEditingController _theoryHeldCtrl =
       TextEditingController(text: "0");
   final TextEditingController _practicalHeldCtrl =
@@ -60,49 +69,163 @@ class _CrSettingsModalState extends State<CrSettingsModal>
     super.initState();
     _activeBatchId = widget.batchId;
     _tabController = TabController(length: 5, vsync: this);
+    _subscribeToStudents();
+    _subscribeToBatches();
     _loadCurrentSettings();
+  }
+
+  void _subscribeToStudents() {
+    _studentsSub?.cancel();
+    if (mounted) {
+      setState(() => _studentsLoaded = false);
+    }
+
+    _studentsSub =
+        _authService.getStudentsStream(batchId: _activeBatchId).listen(
+      (snap) async {
+        List<FirestoreMap> raw = [];
+        List<StudentModel> models = [];
+
+        if (snap.docs.isNotEmpty) {
+          for (final d in snap.docs) {
+            final data = FirestoreMap.from(d.data());
+            data['rollNo'] =
+                (data['rollNo'] as num?)?.toInt() ?? int.tryParse(d.id) ?? 0;
+            raw.add(data);
+            models.add(StudentModel.fromMap(data, d.id));
+          }
+        } else if (_activeBatchId == AppConfig.defaultBatchId) {
+          // Fallback to root students if scoped collection isn't populated yet
+          try {
+            final rootSnap =
+                await _db.collection('students').orderBy('rollNo').get();
+            if (rootSnap.docs.isNotEmpty) {
+              for (final d in rootSnap.docs) {
+                final data = FirestoreMap.from(d.data());
+                data['rollNo'] = (data['rollNo'] as num?)?.toInt() ??
+                    int.tryParse(d.id) ??
+                    0;
+                raw.add(data);
+                models.add(StudentModel.fromMap(data, d.id));
+              }
+            }
+          } catch (_) {}
+
+          if (models.isEmpty) {
+            models = AppConfig.initialRoster
+                .map((s) => StudentModel(
+                      rollNo: s.rollNo,
+                      prn: s.prn,
+                      fullName: s.fullName,
+                      shortName: s.shortName,
+                      isCR: s.isCR,
+                      isAssistCR: s.isAssistCR,
+                    ))
+                .toList();
+            raw = models.map((s) => s.toMap()).toList();
+          }
+        }
+
+        for (final s in models) {
+          _attendedControllers.putIfAbsent(
+            s.rollNo,
+            () => TextEditingController(text: s.lecturesAttended.toString()),
+          );
+        }
+
+        if (mounted) {
+          setState(() {
+            _rawStudents = raw;
+            _students = models;
+            _studentsLoaded = true;
+          });
+        }
+      },
+      onError: (_) {
+        if (mounted) {
+          setState(() => _studentsLoaded = true);
+        }
+      },
+    );
+  }
+
+  void _subscribeToBatches() {
+    _batchesSub?.cancel();
+    _batchesSub = _authService.getBatchesStream().listen(
+      (snap) {
+        final List<BatchModel> loaded =
+            snap.docs.map((d) => BatchModel.fromMap(d.data(), d.id)).toList();
+        if (!loaded.any((b) => b.id == AppConfig.defaultBatchId)) {
+          loaded.insert(
+            0,
+            BatchModel(
+              id: AppConfig.defaultBatchId,
+              name: AppConfig.defaultBatchName,
+              createdAt: DateTime.now(),
+            ),
+          );
+        }
+        if (mounted) {
+          setState(() => _batches = loaded);
+        }
+      },
+      onError: (_) {},
+    );
   }
 
   Future<void> _loadCurrentSettings() async {
     try {
-      DocumentSnapshot snap = await _authService.configRef(_activeBatchId).get();
+      DocumentSnapshot snap =
+          await _authService.configRef(_activeBatchId).get();
       if (!snap.exists) {
         snap = await _db.collection('config').doc('cr_settings').get();
       }
 
-      final data = (snap.data() as Map<String, dynamic>?) ?? {};
+      final data = (snap.data() as FirestoreMap?) ?? {};
       if (mounted) {
         setState(() {
           _cr1EmailCtrl.text =
               (data['cr1Email'] ?? AppConfig.defaultCr1Email).toString();
-          _cr1RollNo = (data['cr1RollNo'] ?? AppConfig.defaultCr1RollNo) as int;
+          _cr1RollNo =
+              ((data['cr1RollNo'] ?? AppConfig.defaultCr1RollNo) as num)
+                  .toInt();
           _cr2EmailCtrl.text =
               (data['cr2Email'] ?? AppConfig.defaultCr2Email).toString();
-          _cr2RollNo = (data['cr2RollNo'] ?? AppConfig.defaultCr2RollNo) as int;
-          _assistCr1RollNo =
-              (data['assistCr1RollNo'] ?? AppConfig.defaultAssistCr1RollNo) as int;
-          _assistCr2RollNo =
-              (data['assistCr2RollNo'] ?? AppConfig.defaultAssistCr2RollNo) as int;
+          _cr2RollNo =
+              ((data['cr2RollNo'] ?? AppConfig.defaultCr2RollNo) as num)
+                  .toInt();
+          _assistCr1RollNo = ((data['assistCr1RollNo'] ??
+                  AppConfig.defaultAssistCr1RollNo) as num)
+              .toInt();
+          _assistCr2RollNo = ((data['assistCr2RollNo'] ??
+                  AppConfig.defaultAssistCr2RollNo) as num)
+              .toInt();
         });
       }
 
-      // Preload student current attendance counts & lecture held totals for backfill tab
       final studentsSnap = await _authService.studentsRef(_activeBatchId).get();
-      int highestHeld = (data['totalLecturesHeld'] ?? 0) as int;
-      int highestTheory = (data['theoryHeld'] ?? 0) as int;
-      int highestPractical = (data['practicalHeld'] ?? 0) as int;
+      int highestHeld = (data['totalLecturesHeld'] as num?)?.toInt() ?? 0;
+      int highestTheory = (data['theoryHeld'] as num?)?.toInt() ?? 0;
+      int highestPractical = (data['practicalHeld'] as num?)?.toInt() ?? 0;
 
       for (final doc in studentsSnap.docs) {
         final sData = doc.data();
-        final int rNo = (sData['rollNo'] ?? 0) as int;
-        final int attended = (sData['lecturesAttended'] ?? 0) as int;
-        final int held = (sData['totalLecturesHeld'] ?? 0) as int;
-        final int tHeld = (sData['theoryHeld'] ?? 0) as int;
-        final int pHeld = (sData['practicalHeld'] ?? 0) as int;
+        final int rNo =
+            (sData['rollNo'] as num?)?.toInt() ?? int.tryParse(doc.id) ?? 0;
+        if (rNo <= 0) continue;
+        final int attended = (sData['lecturesAttended'] as num?)?.toInt() ?? 0;
+        final int held = (sData['totalLecturesHeld'] as num?)?.toInt() ?? 0;
+        final int tHeld = (sData['theoryHeld'] as num?)?.toInt() ?? 0;
+        final int pHeld = (sData['practicalHeld'] as num?)?.toInt() ?? 0;
         if (held > highestHeld) highestHeld = held;
         if (tHeld > highestTheory) highestTheory = tHeld;
         if (pHeld > highestPractical) highestPractical = pHeld;
-        _attendedControllers[rNo] = TextEditingController(text: attended.toString());
+        if (_attendedControllers.containsKey(rNo)) {
+          _attendedControllers[rNo]!.text = attended.toString();
+        } else {
+          _attendedControllers[rNo] =
+              TextEditingController(text: attended.toString());
+        }
       }
       if (mounted) {
         _totalHeldCtrl.text = highestHeld.toString();
@@ -114,6 +237,8 @@ class _CrSettingsModalState extends State<CrSettingsModal>
 
   @override
   void dispose() {
+    _studentsSub?.cancel();
+    _batchesSub?.cancel();
     _tabController.dispose();
     _cr1EmailCtrl.dispose();
     _cr2EmailCtrl.dispose();
@@ -128,15 +253,24 @@ class _CrSettingsModalState extends State<CrSettingsModal>
     super.dispose();
   }
 
-  // 1. SAVE CR & DEPT. CR LEADERSHIP CONFIGURATION (Requirement 4)
+  void _snack(String msg, {bool isError = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        backgroundColor:
+            isError ? AppTheme.red(context) : AppTheme.green(context),
+        content: Text(
+          msg,
+          style:
+              const TextStyle(fontWeight: FontWeight.w700, color: Colors.white),
+        ),
+      ),
+    );
+  }
+
   Future<void> _saveCrSettings() async {
     if (!widget.isMainCR) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          backgroundColor: Color(0xFFEF4444),
-          content: Text("Only Main CRs can modify CR & Dept. CR roles"),
-        ),
-      );
+      _snack("Only Main CRs can modify CR & Dept. CR roles.", isError: true);
       return;
     }
 
@@ -151,38 +285,27 @@ class _CrSettingsModalState extends State<CrSettingsModal>
         newAssistCr1RollNo: _assistCr1RollNo,
         newAssistCr2RollNo: _assistCr2RollNo,
       );
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          backgroundColor: Color(0xFF10B981),
-          content: Text("✅ CR & Dept. CR Whitelist & Badges Updated Live!"),
-        ),
-      );
+      _snack("CR & Dept. CR roles updated live.");
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(backgroundColor: const Color(0xFFEF4444), content: Text("Error: $e")),
-      );
+      _snack("Error: $e", isError: true);
     } finally {
       if (mounted) setState(() => _isSavingCr = false);
     }
   }
 
-  // SAVE CUSTOM LECTURE TOTALS (THEORY & PRACTICAL)
   Future<void> _handleSaveLectureTotals() async {
     final int? theoryHeld = int.tryParse(_theoryHeldCtrl.text.trim());
     final int? practicalHeld = int.tryParse(_practicalHeldCtrl.text.trim());
     final int? totalHeld = int.tryParse(_totalHeldCtrl.text.trim());
 
-    if (theoryHeld == null || theoryHeld < 0 ||
-        practicalHeld == null || practicalHeld < 0 ||
-        totalHeld == null || totalHeld < 0) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          backgroundColor: Color(0xFFEF4444),
-          content: Text("Please enter non-negative counts for Theory, Practical, and Total."),
-        ),
-      );
+    if (theoryHeld == null ||
+        theoryHeld < 0 ||
+        practicalHeld == null ||
+        practicalHeld < 0 ||
+        totalHeld == null ||
+        totalHeld < 0) {
+      _snack("Enter valid non-negative numbers for Theory, Practical & Total.",
+          isError: true);
       return;
     }
 
@@ -194,24 +317,15 @@ class _CrSettingsModalState extends State<CrSettingsModal>
         totalLecturesHeld: totalHeld,
         batchId: _activeBatchId,
       );
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          backgroundColor: const Color(0xFF10B981),
-          content: Text("✅ Lecture Totals updated (Theory: $theoryHeld, Practical: $practicalHeld, Total: $totalHeld)!"),
-        ),
-      );
+      _snack(
+          "Totals synced (Theory: $theoryHeld, Practical: $practicalHeld, Total: $totalHeld).");
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(backgroundColor: const Color(0xFFEF4444), content: Text("Error: $e")),
-      );
+      _snack("Error: $e", isError: true);
     } finally {
       if (mounted) setState(() => _isUpdatingTotals = false);
     }
   }
 
-  // 2. ADD STUDENT DIALOG (Requirement 3)
   void _openAddStudentDialog() {
     final rollCtrl = TextEditingController();
     final fullCtrl = TextEditingController();
@@ -221,24 +335,14 @@ class _CrSettingsModalState extends State<CrSettingsModal>
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: AppTheme.cardBg(ctx),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(18),
-          side: BorderSide(color: AppTheme.borderColor(ctx)),
-        ),
-        title: Row(
-          children: [
-            const Icon(Icons.person_add_rounded, color: Color(0xFF2563EB)),
-            const SizedBox(width: 8),
-            Text(
-              "Add New Student",
-              style: TextStyle(
-                color: AppTheme.textPrimary(ctx),
-                fontWeight: FontWeight.bold,
-                fontSize: 17,
-              ),
-            ),
-          ],
+        title: Text(
+          "Add Student",
+          style: TextStyle(
+            color: AppTheme.textPrimary(ctx),
+            fontWeight: FontWeight.w800,
+            fontSize: 19,
+            letterSpacing: -0.3,
+          ),
         ),
         content: SingleChildScrollView(
           child: Column(
@@ -247,54 +351,38 @@ class _CrSettingsModalState extends State<CrSettingsModal>
               TextField(
                 controller: rollCtrl,
                 keyboardType: TextInputType.number,
-                style: TextStyle(color: AppTheme.textPrimary(ctx)),
-                decoration: InputDecoration(
+                decoration: const InputDecoration(
                   labelText: "Roll Number",
                   hintText: "e.g. 33",
-                  filled: true,
-                  fillColor: AppTheme.innerBg(ctx),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
                 ),
               ),
               const SizedBox(height: 10),
               TextField(
                 controller: fullCtrl,
                 textCapitalization: TextCapitalization.characters,
-                style: TextStyle(color: AppTheme.textPrimary(ctx)),
-                decoration: InputDecoration(
+                decoration: const InputDecoration(
                   labelText: "Full Name (Official)",
                   hintText: "e.g. SHARMA ROHIT VIJAY",
-                  filled: true,
-                  fillColor: AppTheme.innerBg(ctx),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
                 ),
               ),
               const SizedBox(height: 10),
               TextField(
                 controller: shortCtrl,
                 textCapitalization: TextCapitalization.words,
-                style: TextStyle(color: AppTheme.textPrimary(ctx)),
-                decoration: InputDecoration(
-                  labelText: "Short Name (Dashboard Display)",
+                decoration: const InputDecoration(
+                  labelText: "Short Name",
                   hintText: "e.g. Rohit Sharma",
-                  filled: true,
-                  fillColor: AppTheme.innerBg(ctx),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
                 ),
               ),
               const SizedBox(height: 10),
               TextField(
                 controller: prnCtrl,
-                keyboardType: TextInputType.number,
-                maxLength: 10,
-                style: TextStyle(color: AppTheme.textPrimary(ctx)),
-                decoration: InputDecoration(
-                  labelText: "10-Digit College PRN",
+                keyboardType: TextInputType.text,
+                maxLength: 20,
+                decoration: const InputDecoration(
+                  labelText: "College PRN",
                   hintText: "e.g. 2026305033",
                   counterText: "",
-                  filled: true,
-                  fillColor: AppTheme.innerBg(ctx),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
                 ),
               ),
             ],
@@ -303,26 +391,24 @@ class _CrSettingsModalState extends State<CrSettingsModal>
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: Text("Cancel", style: TextStyle(color: AppTheme.textSecondary(ctx))),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF2563EB),
-              foregroundColor: Colors.white,
+            child: Text(
+              "Cancel",
+              style: TextStyle(color: AppTheme.textSecondary(ctx)),
             ),
+          ),
+          FilledButton(
             onPressed: () async {
               final roll = int.tryParse(rollCtrl.text.trim());
               final full = fullCtrl.text.trim();
               final short = shortCtrl.text.trim();
               final prn = prnCtrl.text.trim();
 
-              if (roll == null || roll <= 0 || full.isEmpty || short.isEmpty || prn.isEmpty) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    backgroundColor: Color(0xFFEF4444),
-                    content: Text("Please fill all student details correctly."),
-                  ),
-                );
+              if (roll == null ||
+                  roll <= 0 ||
+                  full.isEmpty ||
+                  short.isEmpty ||
+                  prn.isEmpty) {
+                _snack("Please fill all student details.", isError: true);
                 return;
               }
 
@@ -336,72 +422,53 @@ class _CrSettingsModalState extends State<CrSettingsModal>
                 );
                 if (!ctx.mounted) return;
                 Navigator.pop(ctx);
-                if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    backgroundColor: const Color(0xFF10B981),
-                    content: Text("✅ Student Roll No $roll ($short) added!"),
-                  ),
-                );
+                _snack("Added Roll $roll ($short).");
               } catch (e) {
-                if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    backgroundColor: const Color(0xFFEF4444),
-                    content: Text("Error: $e"),
-                  ),
-                );
+                _snack("Error: $e", isError: true);
               }
             },
-            child: const Text("Add Student", style: TextStyle(fontWeight: FontWeight.bold)),
+            child: const Text("Add"),
           ),
         ],
       ),
     );
   }
 
-  // 3. REMOVE STUDENT DIALOG (Requirement 3)
   Future<void> _confirmRemoveStudent(int rollNo, String fullName) async {
+    final Color red = AppTheme.red(context);
     final bool? confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: AppTheme.cardBg(ctx),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: AppTheme.borderColor(ctx)),
-        ),
-        title: Row(
-          children: [
-            const Icon(Icons.delete_forever_rounded, color: Color(0xFFEF4444)),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                "Remove Student?",
-                style: TextStyle(
-                  color: AppTheme.textPrimary(ctx),
-                  fontWeight: FontWeight.bold,
-                  fontSize: 16.5,
-                ),
-              ),
-            ),
-          ],
+        title: Text(
+          "Remove Student?",
+          style: TextStyle(
+            color: AppTheme.textPrimary(ctx),
+            fontWeight: FontWeight.w800,
+          ),
         ),
         content: Text(
-          "Are you sure you want to remove $fullName (Roll No $rollNo) from this batch?\n\nThis will delete their student record from Firestore and release their device lock.",
-          style: TextStyle(color: AppTheme.textSecondary(ctx), fontSize: 13.5),
+          "Remove $fullName (Roll $rollNo) from this batch? Their record and linked account will be removed.",
+          style: TextStyle(
+            color: AppTheme.textSecondary(ctx),
+            fontSize: 13.5,
+            height: 1.45,
+          ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: Text("Cancel", style: TextStyle(color: AppTheme.textSecondary(ctx))),
+            child: Text(
+              "Cancel",
+              style: TextStyle(color: AppTheme.textSecondary(ctx)),
+            ),
           ),
-          ElevatedButton(
+          FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFFEF4444),
+            style: FilledButton.styleFrom(
+              backgroundColor: red,
               foregroundColor: Colors.white,
             ),
-            child: const Text("Delete Record", style: TextStyle(fontWeight: FontWeight.bold)),
+            child: const Text("Remove"),
           ),
         ],
       ),
@@ -413,33 +480,18 @@ class _CrSettingsModalState extends State<CrSettingsModal>
           batchId: _activeBatchId,
           rollNo: rollNo,
         );
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            backgroundColor: const Color(0xFF10B981),
-            content: Text("✅ Student Roll No $rollNo deleted and device unbound."),
-          ),
-        );
+        _snack("Removed Roll $rollNo.");
       } catch (e) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(backgroundColor: const Color(0xFFEF4444), content: Text("Error: $e")),
-        );
+        _snack("Error: $e", isError: true);
       }
     }
   }
 
-  // 4. CREATE BATCH (Requirement 1)
   Future<void> _handleCreateBatch() async {
     final id = _newBatchIdCtrl.text.trim();
     final name = _newBatchNameCtrl.text.trim();
     if (id.isEmpty || name.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          backgroundColor: Color(0xFFEF4444),
-          content: Text("Please enter both Batch ID and Batch Name."),
-        ),
-      );
+      _snack("Enter both Batch ID and Batch Name.", isError: true);
       return;
     }
 
@@ -448,33 +500,18 @@ class _CrSettingsModalState extends State<CrSettingsModal>
       await _authService.createBatch(batchId: id, batchName: name);
       _newBatchIdCtrl.clear();
       _newBatchNameCtrl.clear();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          backgroundColor: const Color(0xFF10B981),
-          content: Text("✅ Batch '$name' created successfully!"),
-        ),
-      );
+      _snack("Created batch \"$name\".");
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(backgroundColor: const Color(0xFFEF4444), content: Text("Error: $e")),
-      );
+      _snack("Error: $e", isError: true);
     } finally {
       if (mounted) setState(() => _isCreatingBatch = false);
     }
   }
 
-  // 5. BULK BACKFILL
-  Future<void> _saveBulkBackfill(List<StudentModel> students) async {
+  Future<void> _saveBulkBackfill() async {
     final int? totalHeld = int.tryParse(_totalHeldCtrl.text.trim());
     if (totalHeld == null || totalHeld < 0) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          backgroundColor: Color(0xFFEF4444),
-          content: Text("Please enter a valid Total Lectures count (>= 0)."),
-        ),
-      );
+      _snack("Enter a valid Total Lectures count.", isError: true);
       return;
     }
 
@@ -482,7 +519,7 @@ class _CrSettingsModalState extends State<CrSettingsModal>
     final int? practicalHeld = int.tryParse(_practicalHeldCtrl.text.trim());
 
     final Map<int, int> studentAttendedMap = {};
-    for (final s in students) {
+    for (final s in _students) {
       final ctrl = _attendedControllers[s.rollNo];
       final int attended = int.tryParse(ctrl?.text.trim() ?? "0") ?? 0;
       studentAttendedMap[s.rollNo] = attended.clamp(0, totalHeld);
@@ -497,18 +534,9 @@ class _CrSettingsModalState extends State<CrSettingsModal>
         practicalHeld: practicalHeld,
         batchId: _activeBatchId,
       );
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          backgroundColor: const Color(0xFF10B981),
-          content: Text("✅ Backfill saved for ${students.length} students ($totalHeld Total Held)!"),
-        ),
-      );
+      _snack("Backfill saved for ${_students.length} students.");
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(backgroundColor: const Color(0xFFEF4444), content: Text("Error: $e")),
-      );
+      _snack("Error: $e", isError: true);
     } finally {
       if (mounted) setState(() => _isSavingBackfill = false);
     }
@@ -516,56 +544,95 @@ class _CrSettingsModalState extends State<CrSettingsModal>
 
   @override
   Widget build(BuildContext context) {
+    final Color bg = AppTheme.scaffoldBg(context);
+    final Color surface = AppTheme.cardBg(context);
+    final Color fg = AppTheme.textPrimary(context);
+    final Color muted = AppTheme.textSecondary(context);
+
     return Container(
       height: MediaQuery.of(context).size.height * 0.90,
       decoration: BoxDecoration(
-        color: AppTheme.cardBg(context),
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+        color: bg,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(32)),
       ),
       child: Column(
         children: [
           const SizedBox(height: 12),
           Container(
-            width: 44,
-            height: 5,
+            width: 40,
+            height: 4,
             decoration: BoxDecoration(
-              color: AppTheme.borderColor(context),
-              borderRadius: BorderRadius.circular(10),
+              color: muted.withValues(alpha: 0.35),
+              borderRadius: BorderRadius.circular(99),
             ),
           ),
-          const SizedBox(height: 12),
-          Text(
-            "CR Admin & Roster Manager",
-            style: TextStyle(
-              fontSize: 17.5,
-              fontWeight: FontWeight.w900,
-              color: AppTheme.textPrimary(context),
+          const SizedBox(height: 14),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20),
+            child: Row(
+              children: [
+                Text(
+                  "CR Settings",
+                  style: TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: -0.6,
+                    color: fg,
+                  ),
+                ),
+                const Spacer(),
+                IconButton(
+                  onPressed: () => Navigator.pop(context),
+                  icon: Icon(Icons.close_rounded, color: muted),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Container(
+              height: 44,
+              padding: const EdgeInsets.all(4),
+              decoration: BoxDecoration(
+                color: surface,
+                borderRadius: BorderRadius.circular(99),
+                border: Border.all(color: AppTheme.hairline(context)),
+              ),
+              child: TabBar(
+                controller: _tabController,
+                isScrollable: true,
+                tabAlignment: TabAlignment.start,
+                dividerColor: Colors.transparent,
+                indicatorSize: TabBarIndicatorSize.tab,
+                indicator: BoxDecoration(
+                  color: fg,
+                  borderRadius: BorderRadius.circular(99),
+                ),
+                labelColor: surface,
+                unselectedLabelColor: muted,
+                labelStyle: const TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 12.5,
+                ),
+                tabs: const [
+                  Tab(text: "Roster"),
+                  Tab(text: "CR Access"),
+                  Tab(text: "Accounts"),
+                  Tab(text: "Batches"),
+                  Tab(text: "Backfill"),
+                ],
+              ),
             ),
           ),
           const SizedBox(height: 10),
-          TabBar(
-            controller: _tabController,
-            indicatorColor: const Color(0xFF2563EB),
-            indicatorWeight: 3,
-            labelColor: const Color(0xFF2563EB),
-            unselectedLabelColor: AppTheme.textSecondary(context),
-            isScrollable: true,
-            labelStyle: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
-            tabs: const [
-              Tab(icon: Icon(Icons.people_alt_rounded, size: 20), text: "Roster"),
-              Tab(icon: Icon(Icons.admin_panel_settings_rounded, size: 20), text: "CR Access"),
-              Tab(icon: Icon(Icons.phonelink_erase_rounded, size: 20), text: "Device Locks"),
-              Tab(icon: Icon(Icons.class_rounded, size: 20), text: "Batches"),
-              Tab(icon: Icon(Icons.history_toggle_off_rounded, size: 20), text: "Backfill"),
-            ],
-          ),
           Expanded(
             child: TabBarView(
               controller: _tabController,
               children: [
                 _buildRosterTab(),
                 _buildCrAccessTab(),
-                _buildDeviceLocksTab(),
+                _buildAccountLocksTab(),
                 _buildBatchesTab(),
                 _buildBackfillTab(),
               ],
@@ -577,196 +644,180 @@ class _CrSettingsModalState extends State<CrSettingsModal>
   }
 
   // ===========================================================================
-  // TAB 1: ROSTER (ADD, VIEW, REMOVE STUDENTS - Requirement 3)
+  // TAB 1: ROSTER
   // ===========================================================================
   Widget _buildRosterTab() {
-    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: _authService.getStudentsStream(batchId: _activeBatchId),
-      builder: (context, snapshot) {
-        List<StudentModel> students = [];
-        if (snapshot.hasData && snapshot.data!.docs.isNotEmpty) {
-          students = snapshot.data!.docs
-              .map((d) => StudentModel.fromMap(d.data(), d.id))
-              .toList();
-        } else if (_activeBatchId == AppConfig.defaultBatchId) {
-          students = AppConfig.initialRoster
-              .map((s) => StudentModel(
-                    rollNo: s.rollNo,
-                    prn: s.prn,
-                    fullName: s.fullName,
-                    shortName: s.shortName,
-                    isCR: s.isCR,
-                    isAssistCR: s.isAssistCR,
-                  ))
-              .toList();
-        }
+    final Color surface = AppTheme.cardBg(context);
+    final Color inner = AppTheme.innerBg(context);
+    final Color fg = AppTheme.textPrimary(context);
+    final Color muted = AppTheme.textSecondary(context);
+    final Color red = AppTheme.red(context);
 
-        return Column(
-          children: [
-            // Top Action Header with "+ Add Student"
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              decoration: BoxDecoration(
-                color: AppTheme.innerBg(context),
-                border: Border(bottom: BorderSide(color: AppTheme.borderColor(context))),
+    if (!_studentsLoaded) {
+      return const Center(child: ExpressiveLoader(size: 52));
+    }
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(18, 4, 18, 10),
+          child: Row(
+            children: [
+              Text(
+                "${_students.length} ENROLLED",
+                style: TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 11.5,
+                  letterSpacing: 1.1,
+                  color: muted,
+                ),
               ),
-              child: Row(
-                children: [
-                  Text(
-                    "Total Enrolled: ${students.length}",
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 13.5,
-                      color: AppTheme.textPrimary(context),
-                    ),
-                  ),
-                  const Spacer(),
-                  ElevatedButton.icon(
-                    onPressed: _openAddStudentDialog,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF2563EB),
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                    ),
-                    icon: const Icon(Icons.person_add_rounded, size: 17),
-                    label: const Text(
-                      "Add Student",
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
-                    ),
-                  ),
-                ],
+              const Spacer(),
+              FilledButton.icon(
+                onPressed: _openAddStudentDialog,
+                style: FilledButton.styleFrom(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                ),
+                icon: const Icon(Icons.person_add_rounded, size: 17),
+                label: const Text("Add Student"),
               ),
-            ),
-            Expanded(
-              child: students.isEmpty
-                  ? Center(
-                      child: Text(
-                        "No students enrolled yet.\nTap 'Add Student' above to start.",
-                        textAlign: TextAlign.center,
-                        style: TextStyle(color: AppTheme.textSecondary(context)),
+            ],
+          ),
+        ),
+        Expanded(
+          child: _students.isEmpty
+              ? Center(
+                  child: Text(
+                    "No students enrolled yet.",
+                    style: TextStyle(color: muted),
+                  ),
+                )
+              : ListView.separated(
+                  padding: const EdgeInsets.fromLTRB(18, 0, 18, 24),
+                  itemCount: _students.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 8),
+                  itemBuilder: (context, index) {
+                    final student = _students[index];
+                    final bool isCr = student.isCR;
+                    final bool isAssistCr = student.isAssistCR;
+
+                    return Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 14, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: surface,
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: AppTheme.hairline(context)),
                       ),
-                    )
-                  : ListView.separated(
-                      padding: const EdgeInsets.all(12),
-                      itemCount: students.length,
-                      separatorBuilder: (_, __) =>
-                          Divider(color: AppTheme.borderColor(context), height: 1),
-                      itemBuilder: (context, index) {
-                        final student = students[index];
-                        final bool isCr = student.isCR;
-                        final bool isAssistCr = student.isAssistCR;
-
-                        return ListTile(
-                          contentPadding:
-                              const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                          leading: CircleAvatar(
-                            backgroundColor: isCr
-                                ? const Color(0xFF2563EB)
-                                : isAssistCr
-                                    ? const Color(0xFF8B5CF6)
-                                    : AppTheme.innerBg(context),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 38,
+                            height: 38,
+                            decoration: BoxDecoration(
+                              color: isCr ? fg : inner,
+                              borderRadius: BorderRadius.circular(13),
+                            ),
+                            alignment: Alignment.center,
                             child: Text(
                               student.rollNo.toString().padLeft(2, '0'),
                               style: TextStyle(
-                                color: (isCr || isAssistCr)
-                                    ? Colors.white
-                                    : AppTheme.textPrimary(context),
-                                fontWeight: FontWeight.bold,
+                                color: isCr ? surface : fg,
+                                fontWeight: FontWeight.w900,
                                 fontSize: 13,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
                               ),
                             ),
                           ),
-                          title: Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  student.fullName,
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.bold,
-                                    color: AppTheme.textPrimary(context),
-                                  ),
-                                ),
-                              ),
-                              if (isCr)
-                                Container(
-                                  margin: const EdgeInsets.only(left: 6),
-                                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFF2563EB),
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  child: const Text(
-                                    "CR",
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 10,
-                                      fontWeight: FontWeight.w900,
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        student.fullName,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: fg,
+                                        ),
+                                      ),
                                     ),
-                                  ),
-                                )
-                              else if (isAssistCr)
-                                Container(
-                                  margin: const EdgeInsets.only(left: 6),
-                                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFF8B5CF6),
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  child: const Text(
-                                    "Dept. CR",
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 10,
-                                      fontWeight: FontWeight.w900,
-                                    ),
-                                  ),
+                                    if (isCr || isAssistCr) ...[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 7, vertical: 2),
+                                        decoration: BoxDecoration(
+                                          color: isCr ? fg : inner,
+                                          borderRadius:
+                                              BorderRadius.circular(99),
+                                        ),
+                                        child: Text(
+                                          isCr ? "CR" : "DEPT CR",
+                                          style: TextStyle(
+                                            color: isCr ? surface : fg,
+                                            fontSize: 9.5,
+                                            fontWeight: FontWeight.w900,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
                                 ),
-                            ],
-                          ),
-                          subtitle: Text(
-                            "PRN: ${student.prn} • ${student.shortName}",
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: AppTheme.textSecondary(context),
+                                Text(
+                                  "PRN ${student.prn} · ${student.shortName}",
+                                  style:
+                                      TextStyle(fontSize: 11.5, color: muted),
+                                ),
+                              ],
                             ),
                           ),
-                          trailing: IconButton(
+                          IconButton(
                             tooltip: "Remove Student",
-                            icon: const Icon(
-                              Icons.delete_outline_rounded,
-                              color: Color(0xFFEF4444),
-                            ),
+                            icon: Icon(Icons.delete_outline_rounded,
+                                color: red, size: 20),
                             onPressed: () => _confirmRemoveStudent(
                               student.rollNo,
                               student.fullName,
                             ),
                           ),
-                        );
-                      },
-                    ),
-            ),
-          ],
-        );
-      },
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
     );
   }
 
   // ===========================================================================
-  // TAB 2: CR ACCESS & WHITELIST (ALL 6 LEADERSHIP FIELDS - Requirement 4)
+  // TAB 2: CR ACCESS & LEADERSHIP
   // ===========================================================================
   Widget _buildCrAccessTab() {
+    final Color surface = AppTheme.cardBg(context);
+    final Color fg = AppTheme.textPrimary(context);
+    final Color muted = AppTheme.textSecondary(context);
+    final Color amber = AppTheme.amber(context);
+
     if (!widget.isMainCR) {
       return Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24.0),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
           child: Container(
             padding: const EdgeInsets.all(24),
             decoration: BoxDecoration(
-              color: AppTheme.innerBg(context),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: AppTheme.borderColor(context)),
+              color: surface,
+              borderRadius: BorderRadius.circular(28),
+              border: Border.all(color: AppTheme.hairline(context)),
             ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -774,43 +825,26 @@ class _CrSettingsModalState extends State<CrSettingsModal>
                 Container(
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
-                    color: const Color(0xFFF59E0B).withValues(alpha: 0.12),
+                    color: amber.withValues(alpha: 0.14),
                     shape: BoxShape.circle,
                   ),
-                  child: const Icon(
-                    Icons.lock_person_rounded,
-                    color: Color(0xFFF59E0B),
-                    size: 40,
-                  ),
+                  child:
+                      Icon(Icons.lock_person_rounded, color: amber, size: 34),
                 ),
                 const SizedBox(height: 16),
                 Text(
-                  "CR Role Management Locked",
+                  "Main CR Only",
                   style: TextStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.bold,
-                    color: AppTheme.textPrimary(context),
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                    color: fg,
                   ),
                 ),
-                const SizedBox(height: 10),
-                const Text(
-                  "Only Main CRs can modify CR & Dept. CR roles",
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w700,
-                    color: Color(0xFFF59E0B),
-                  ),
-                ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 8),
                 Text(
-                  "As a Dept. CR, you can manage attendance polls, view student rosters, manage device locks, and adjust lecture totals.",
+                  "Only Main CRs can reassign CR & Dept. CR roles. As a Dept. CR, you can still run polls, manage the roster, unlink accounts, and backfill totals.",
                   textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    color: AppTheme.textSecondary(context),
-                    height: 1.4,
-                  ),
+                  style: TextStyle(fontSize: 13, color: muted, height: 1.45),
                 ),
               ],
             ),
@@ -819,504 +853,492 @@ class _CrSettingsModalState extends State<CrSettingsModal>
       );
     }
 
-    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: _authService.getStudentsStream(batchId: _activeBatchId),
-      builder: (context, snapshot) {
-        List<StudentModel> students = [];
-        if (snapshot.hasData && snapshot.data!.docs.isNotEmpty) {
-          students = snapshot.data!.docs
-              .map((d) => StudentModel.fromMap(d.data(), d.id))
-              .toList();
-        } else if (_activeBatchId == AppConfig.defaultBatchId) {
-          students = AppConfig.initialRoster
-              .map((s) => StudentModel(
-                    rollNo: s.rollNo,
-                    prn: s.prn,
-                    fullName: s.fullName,
-                    shortName: s.shortName,
-                    isCR: s.isCR,
-                  ))
-              .toList();
-        }
+    if (!_studentsLoaded) {
+      return const Center(child: ExpressiveLoader(size: 52));
+    }
 
-        // Ensure roll numbers exist in student list
-        final studentRolls = students.map((s) => s.rollNo).toSet();
-        if (students.isNotEmpty) {
-          if (!studentRolls.contains(_cr1RollNo)) _cr1RollNo = students.first.rollNo;
-          if (!studentRolls.contains(_cr2RollNo)) _cr2RollNo = students.last.rollNo;
-          if (!studentRolls.contains(_assistCr1RollNo)) _assistCr1RollNo = students.first.rollNo;
-          if (!studentRolls.contains(_assistCr2RollNo)) _assistCr2RollNo = students.last.rollNo;
-        }
+    final studentRolls = _students.map((s) => s.rollNo).toSet();
+    if (_students.isNotEmpty) {
+      if (!studentRolls.contains(_cr1RollNo)) {
+        _cr1RollNo = _students.first.rollNo;
+      }
+      if (!studentRolls.contains(_cr2RollNo)) {
+        _cr2RollNo = _students.last.rollNo;
+      }
+      if (!studentRolls.contains(_assistCr1RollNo)) {
+        _assistCr1RollNo = _students.first.rollNo;
+      }
+      if (!studentRolls.contains(_assistCr2RollNo)) {
+        _assistCr2RollNo = _students.last.rollNo;
+      }
+    }
 
-        return SingleChildScrollView(
-          padding: const EdgeInsets.all(20),
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(18, 6, 18, 28),
+      children: [
+        _sectionCard(
+          title: "PRIMARY CR (CR 1)",
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // SECTION A: CR 1
-              const Text(
-                "CR 1 Configuration (Primary CR)",
-                style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFF2563EB),
-                  fontSize: 14,
-                ),
-              ),
-              const SizedBox(height: 8),
               TextField(
                 controller: _cr1EmailCtrl,
-                style: TextStyle(color: AppTheme.textPrimary(context)),
-                decoration: InputDecoration(
-                  labelText: "CR 1 Whitelisted Gmail",
-                  labelStyle: TextStyle(color: AppTheme.textSecondary(context)),
-                  prefixIcon: Icon(Icons.email_outlined, color: AppTheme.textSecondary(context)),
-                  filled: true,
-                  fillColor: AppTheme.innerBg(context),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                decoration: const InputDecoration(
+                  labelText: "CR 1 Gmail",
+                  prefixIcon: Icon(Icons.email_outlined, size: 19),
                 ),
               ),
               const SizedBox(height: 10),
-              DropdownButtonFormField<int>(
-                key: ValueKey('cr1_$_cr1RollNo'),
-                initialValue: _cr1RollNo,
-                dropdownColor: AppTheme.cardBg(context),
-                style: TextStyle(color: AppTheme.textPrimary(context)),
-                decoration: InputDecoration(
-                  labelText: "CR 1 Roll Number",
-                  labelStyle: TextStyle(color: AppTheme.textSecondary(context)),
-                  filled: true,
-                  fillColor: AppTheme.innerBg(context),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                ),
-                items: students.map((s) {
-                  return DropdownMenuItem<int>(
-                    value: s.rollNo,
-                    child: Text(
-                      "${s.rollNo}. ${s.shortName}",
-                      style: TextStyle(color: AppTheme.textPrimary(context)),
-                    ),
-                  );
-                }).toList(),
-                onChanged: (v) {
-                  if (v != null) setState(() => _cr1RollNo = v);
-                },
+              _rollDropdown(
+                keyId: 'cr1_$_cr1RollNo',
+                label: "CR 1 Roll Number",
+                value: _cr1RollNo,
+                students: _students,
+                onChanged: (v) => setState(() => _cr1RollNo = v),
               ),
-              const SizedBox(height: 22),
-
-              // SECTION B: CR 2
-              const Text(
-                "CR 2 Configuration (Secondary CR)",
-                style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFF2563EB),
-                  fontSize: 14,
-                ),
-              ),
-              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        _sectionCard(
+          title: "SECONDARY CR (CR 2)",
+          child: Column(
+            children: [
               TextField(
                 controller: _cr2EmailCtrl,
-                style: TextStyle(color: AppTheme.textPrimary(context)),
-                decoration: InputDecoration(
-                  labelText: "CR 2 Whitelisted Gmail",
-                  labelStyle: TextStyle(color: AppTheme.textSecondary(context)),
-                  prefixIcon: Icon(Icons.email_outlined, color: AppTheme.textSecondary(context)),
-                  filled: true,
-                  fillColor: AppTheme.innerBg(context),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                decoration: const InputDecoration(
+                  labelText: "CR 2 Gmail",
+                  prefixIcon: Icon(Icons.email_outlined, size: 19),
                 ),
               ),
               const SizedBox(height: 10),
-              DropdownButtonFormField<int>(
-                key: ValueKey('cr2_$_cr2RollNo'),
-                initialValue: _cr2RollNo,
-                dropdownColor: AppTheme.cardBg(context),
-                style: TextStyle(color: AppTheme.textPrimary(context)),
-                decoration: InputDecoration(
-                  labelText: "CR 2 Roll Number",
-                  labelStyle: TextStyle(color: AppTheme.textSecondary(context)),
-                  filled: true,
-                  fillColor: AppTheme.innerBg(context),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                ),
-                items: students.map((s) {
-                  return DropdownMenuItem<int>(
-                    value: s.rollNo,
-                    child: Text(
-                      "${s.rollNo}. ${s.shortName}",
-                      style: TextStyle(color: AppTheme.textPrimary(context)),
-                    ),
-                  );
-                }).toList(),
-                onChanged: (v) {
-                  if (v != null) setState(() => _cr2RollNo = v);
-                },
+              _rollDropdown(
+                keyId: 'cr2_$_cr2RollNo',
+                label: "CR 2 Roll Number",
+                value: _cr2RollNo,
+                students: _students,
+                onChanged: (v) => setState(() => _cr2RollNo = v),
               ),
-              const SizedBox(height: 22),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        _sectionCard(
+          title: "DEPT. CRs",
+          child: Column(
+            children: [
+              _rollDropdown(
+                keyId: 'assist1_$_assistCr1RollNo',
+                label: "Dept. CR 1 Roll Number",
+                value: _assistCr1RollNo,
+                students: _students,
+                onChanged: (v) => setState(() => _assistCr1RollNo = v),
+              ),
+              const SizedBox(height: 10),
+              _rollDropdown(
+                keyId: 'assist2_$_assistCr2RollNo',
+                label: "Dept. CR 2 Roll Number",
+                value: _assistCr2RollNo,
+                students: _students,
+                onChanged: (v) => setState(() => _assistCr2RollNo = v),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 18),
+        SizedBox(
+          height: 54,
+          child: FilledButton.icon(
+            onPressed: _isSavingCr ? null : _saveCrSettings,
+            icon: _isSavingCr
+                ? ExpressiveLoader(
+                    size: 20,
+                    contained: false,
+                    color: surface,
+                  )
+                : const Icon(Icons.save_rounded, size: 20),
+            label:
+                Text(_isSavingCr ? "Saving Roles..." : "Save Leadership Roles"),
+          ),
+        ),
+      ],
+    );
+  }
 
-              // SECTION C: DEPT. CRs
-              const Text(
-                "Dept. CRs (Department Leadership Support)",
+  Widget _sectionCard({required String title, required Widget child}) {
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: AppTheme.cardBg(context),
+        borderRadius: BorderRadius.circular(26),
+        border: Border.all(color: AppTheme.hairline(context)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 1.2,
+              color: AppTheme.textSecondary(context),
+            ),
+          ),
+          const SizedBox(height: 12),
+          child,
+        ],
+      ),
+    );
+  }
+
+  Widget _rollDropdown({
+    required String keyId,
+    required String label,
+    required int value,
+    required List<StudentModel> students,
+    required ValueChanged<int> onChanged,
+  }) {
+    return DropdownButtonFormField<int>(
+      key: ValueKey(keyId),
+      initialValue: students.isEmpty ? null : value,
+      dropdownColor: AppTheme.cardBg(context),
+      style: TextStyle(
+        color: AppTheme.textPrimary(context),
+        fontWeight: FontWeight.w600,
+        fontSize: 14,
+      ),
+      decoration: InputDecoration(labelText: label),
+      items: students.map((s) {
+        return DropdownMenuItem<int>(
+          value: s.rollNo,
+          child: Text(
+            "${s.rollNo.toString().padLeft(2, '0')} · ${s.shortName}",
+            style: TextStyle(color: AppTheme.textPrimary(context)),
+          ),
+        );
+      }).toList(),
+      onChanged: (v) {
+        if (v != null) onChanged(v);
+      },
+    );
+  }
+
+  // ===========================================================================
+  // TAB 3: LINKED GOOGLE ACCOUNTS (Instant — zero buffering!)
+  // ===========================================================================
+  Widget _buildAccountLocksTab() {
+    final Color surface = AppTheme.cardBg(context);
+    final Color inner = AppTheme.innerBg(context);
+    final Color fg = AppTheme.textPrimary(context);
+    final Color muted = AppTheme.textSecondary(context);
+    final Color green = AppTheme.green(context);
+    final Color red = AppTheme.red(context);
+
+    if (!_studentsLoaded) {
+      return const Center(child: ExpressiveLoader(size: 52));
+    }
+
+    if (_rawStudents.isEmpty) {
+      return Center(
+        child: Text(
+          "No students in this batch.",
+          style: TextStyle(color: muted),
+        ),
+      );
+    }
+
+    final int linkedCount = _rawStudents.where((d) {
+      final uid = d['googleUid']?.toString() ?? '';
+      final dev = d['boundDeviceId']?.toString() ?? '';
+      return uid.isNotEmpty || dev.isNotEmpty;
+    }).length;
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(18, 4, 18, 10),
+          child: Row(
+            children: [
+              Text(
+                "$linkedCount OF ${_rawStudents.length} ACCOUNTS LINKED",
                 style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFF8B5CF6),
-                  fontSize: 14,
+                  fontWeight: FontWeight.w800,
+                  fontSize: 11.5,
+                  letterSpacing: 1.1,
+                  color: muted,
                 ),
               ),
-              const SizedBox(height: 8),
-              DropdownButtonFormField<int>(
-                key: ValueKey('assist1_$_assistCr1RollNo'),
-                initialValue: _assistCr1RollNo,
-                dropdownColor: AppTheme.cardBg(context),
-                style: TextStyle(color: AppTheme.textPrimary(context)),
-                decoration: InputDecoration(
-                  labelText: "Dept. CR 1 Roll Number",
-                  labelStyle: TextStyle(color: AppTheme.textSecondary(context)),
-                  filled: true,
-                  fillColor: AppTheme.innerBg(context),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                ),
-                items: students.map((s) {
-                  return DropdownMenuItem<int>(
-                    value: s.rollNo,
-                    child: Text(
-                      "${s.rollNo}. ${s.shortName}",
-                      style: TextStyle(color: AppTheme.textPrimary(context)),
-                    ),
-                  );
-                }).toList(),
-                onChanged: (v) {
-                  if (v != null) setState(() => _assistCr1RollNo = v);
-                },
-              ),
-              const SizedBox(height: 10),
-              DropdownButtonFormField<int>(
-                key: ValueKey('assist2_$_assistCr2RollNo'),
-                initialValue: _assistCr2RollNo,
-                dropdownColor: AppTheme.cardBg(context),
-                style: TextStyle(color: AppTheme.textPrimary(context)),
-                decoration: InputDecoration(
-                  labelText: "Dept. CR 2 Roll Number",
-                  labelStyle: TextStyle(color: AppTheme.textSecondary(context)),
-                  filled: true,
-                  fillColor: AppTheme.innerBg(context),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                ),
-                items: students.map((s) {
-                  return DropdownMenuItem<int>(
-                    value: s.rollNo,
-                    child: Text(
-                      "${s.rollNo}. ${s.shortName}",
-                      style: TextStyle(color: AppTheme.textPrimary(context)),
-                    ),
-                  );
-                }).toList(),
-                onChanged: (v) {
-                  if (v != null) setState(() => _assistCr2RollNo = v);
-                },
-              ),
-              const SizedBox(height: 24),
-
+              const Spacer(),
               Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                 decoration: BoxDecoration(
-                  gradient: AppTheme.primaryGradient,
-                  borderRadius: BorderRadius.circular(12),
+                  color: green.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(99),
                 ),
-                child: ElevatedButton.icon(
-                  onPressed: _isSavingCr ? null : _saveCrSettings,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.transparent,
-                    shadowColor: Colors.transparent,
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(vertical: 15),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  icon: const Icon(Icons.save_rounded),
-                  label: Text(
-                    _isSavingCr ? "UPDATING ROLES..." : "SAVE LEADERSHIP ROLES & WHITELIST",
-                    style: const TextStyle(fontWeight: FontWeight.bold),
+                child: Text(
+                  "Tap unlink to reset",
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: green,
                   ),
                 ),
               ),
             ],
           ),
-        );
-      },
-    );
-  }
+        ),
+        Expanded(
+          child: ListView.separated(
+            padding: const EdgeInsets.fromLTRB(18, 0, 18, 24),
+            itemCount: _rawStudents.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 8),
+            itemBuilder: (context, index) {
+              final data = _rawStudents[index];
+              final int rollNo = (data['rollNo'] as num?)?.toInt() ?? 0;
+              final String fullName = (data['fullName'] ?? '').toString();
+              final String? googleEmail = data['googleEmail'] as String?;
+              final String? googleUid = data['googleUid'] as String?;
+              final String? boundDevice = data['boundDeviceId'] as String?;
 
-  // ===========================================================================
-  // TAB 3: RESET STUDENT DEVICE LOCKS
-  // ===========================================================================
-  Widget _buildDeviceLocksTab() {
-    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: _authService.getStudentsStream(batchId: _activeBatchId),
-      builder: (context, snapshot) {
-        if (!snapshot.hasData) {
-          return const Center(child: CircularProgressIndicator());
-        }
-        final docs = snapshot.data!.docs;
-        if (docs.isEmpty) {
-          return Center(
-            child: Text(
-              "No students enrolled in this batch.",
-              style: TextStyle(color: AppTheme.textSecondary(context)),
-            ),
-          );
-        }
+              final bool isLinked =
+                  (googleUid != null && googleUid.isNotEmpty) ||
+                      (boundDevice != null && boundDevice.isNotEmpty);
 
-        return ListView.separated(
-          padding: const EdgeInsets.all(16),
-          itemCount: docs.length,
-          separatorBuilder: (_, __) =>
-              Divider(color: AppTheme.borderColor(context), height: 1),
-          itemBuilder: (context, index) {
-            final data = docs[index].data();
-            final int rollNo = (data['rollNo'] ?? 0) as int;
-            final String fullName = (data['fullName'] ?? '').toString();
-            final String? boundDevice = data['boundDeviceId'] as String?;
-            final bool isLocked = boundDevice != null && boundDevice.isNotEmpty;
+              final String statusSub =
+                  (googleEmail != null && googleEmail.isNotEmpty)
+                      ? googleEmail
+                      : (boundDevice != null && boundDevice.isNotEmpty
+                          ? "Legacy device: $boundDevice"
+                          : "Not linked yet");
 
-            return ListTile(
-              contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              leading: CircleAvatar(
-                backgroundColor: isLocked ? const Color(0xFF2563EB) : AppTheme.innerBg(context),
-                child: Text(
-                  rollNo.toString().padLeft(2, '0'),
-                  style: TextStyle(
-                    color: isLocked ? Colors.white : AppTheme.textSecondary(context),
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13,
-                  ),
+              return Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  color: surface,
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: AppTheme.hairline(context)),
                 ),
-              ),
-              title: Text(
-                fullName,
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.bold,
-                  color: AppTheme.textPrimary(context),
-                ),
-              ),
-              subtitle: Text(
-                isLocked ? "🔒 Bound: $boundDevice" : "🔓 Unbound (Locks on login)",
-                style: TextStyle(
-                  fontSize: 11.5,
-                  color: isLocked ? const Color(0xFF2563EB) : AppTheme.textSecondary(context),
-                ),
-              ),
-              trailing: IconButton(
-                tooltip: "Reset Device Lock",
-                icon: Icon(
-                  Icons.lock_reset_rounded,
-                  color: isLocked
-                      ? const Color(0xFFEF4444)
-                      : AppTheme.textSecondary(context).withValues(alpha: 0.3),
-                ),
-                onPressed: !isLocked
-                    ? null
-                    : () async {
-                        await _authService.resetStudentDeviceLock(
-                          rollNo,
-                          batchId: _activeBatchId,
-                        );
-                        if (!context.mounted) return;
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text("Device lock cleared for Roll No $rollNo"),
-                          ),
-                        );
-                      },
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
-
-  // ===========================================================================
-  // TAB 4: BATCHES (SWITCH & CREATE BATCHES - Requirement 1)
-  // ===========================================================================
-  Widget _buildBatchesTab() {
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // Create New Batch Card
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: AppTheme.innerBg(context),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: AppTheme.borderColor(context)),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+                child: Row(
                   children: [
-                    const Icon(Icons.add_circle_outline_rounded, color: Color(0xFF2563EB)),
-                    const SizedBox(width: 8),
-                    Text(
-                      "Create New Batch / Class",
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.bold,
-                        color: AppTheme.textPrimary(context),
+                    Container(
+                      width: 38,
+                      height: 38,
+                      decoration: BoxDecoration(
+                        color: isLinked ? green.withValues(alpha: 0.14) : inner,
+                        borderRadius: BorderRadius.circular(13),
                       ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        rollNo.toString().padLeft(2, '0'),
+                        style: TextStyle(
+                          color: isLinked ? green : muted,
+                          fontWeight: FontWeight.w900,
+                          fontSize: 13,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            fullName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: fg,
+                            ),
+                          ),
+                          Text(
+                            statusSub,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: isLinked ? green : muted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: "Unlink Google Account",
+                      icon: Icon(
+                        Icons.link_off_rounded,
+                        color: isLinked ? red : muted.withValues(alpha: 0.25),
+                        size: 20,
+                      ),
+                      onPressed: !isLinked
+                          ? null
+                          : () async {
+                              await _authService.resetStudentDeviceLock(
+                                rollNo,
+                                batchId: _activeBatchId,
+                              );
+                              _snack("Account unlinked for Roll $rollNo.");
+                            },
                     ),
                   ],
                 ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _newBatchIdCtrl,
-                  style: TextStyle(color: AppTheme.textPrimary(context)),
-                  decoration: InputDecoration(
-                    labelText: "Batch ID (Namespace)",
-                    hintText: "e.g. pharmd_sy_2026",
-                    filled: true,
-                    fillColor: AppTheme.cardBg(context),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _newBatchNameCtrl,
-                  style: TextStyle(color: AppTheme.textPrimary(context)),
-                  decoration: InputDecoration(
-                    labelText: "Batch / Class Name",
-                    hintText: "e.g. Second Year Pharm D",
-                    filled: true,
-                    fillColor: AppTheme.cardBg(context),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton.icon(
-                    onPressed: _isCreatingBatch ? null : _handleCreateBatch,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF2563EB),
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                    ),
-                    icon: const Icon(Icons.check_rounded),
-                    label: Text(
-                      _isCreatingBatch ? "CREATING BATCH..." : "CREATE BATCH",
-                      style: const TextStyle(fontWeight: FontWeight.bold),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 20),
-
-          Text(
-            "Registered Batches at GCOP",
-            style: TextStyle(
-              fontSize: 14.5,
-              fontWeight: FontWeight.bold,
-              color: AppTheme.textSecondary(context),
-            ),
-          ),
-          const SizedBox(height: 8),
-
-          StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-            stream: _authService.getBatchesStream(),
-            builder: (context, snapshot) {
-              List<BatchModel> batches = [
-                BatchModel(
-                  id: AppConfig.defaultBatchId,
-                  name: AppConfig.defaultBatchName,
-                  createdAt: DateTime.now(),
-                ),
-              ];
-
-              if (snapshot.hasData && snapshot.data!.docs.isNotEmpty) {
-                final loaded = snapshot.data!.docs
-                    .map((d) => BatchModel.fromMap(d.data(), d.id))
-                    .toList();
-                if (!loaded.any((b) => b.id == AppConfig.defaultBatchId)) {
-                  loaded.insert(0, batches.first);
-                }
-                batches = loaded;
-              }
-
-              return ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: batches.length,
-                separatorBuilder: (_, __) => const SizedBox(height: 8),
-                itemBuilder: (context, index) {
-                  final b = batches[index];
-                  final bool isActive = (b.id == _activeBatchId);
-
-                  return Container(
-                    decoration: BoxDecoration(
-                      color: isActive
-                          ? const Color(0xFF2563EB).withValues(alpha: 0.1)
-                          : AppTheme.innerBg(context),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: isActive ? const Color(0xFF2563EB) : AppTheme.borderColor(context),
-                        width: isActive ? 1.5 : 1.0,
-                      ),
-                    ),
-                    child: ListTile(
-                      leading: Icon(
-                        isActive ? Icons.check_circle_rounded : Icons.school_rounded,
-                        color: isActive ? const Color(0xFF2563EB) : AppTheme.textSecondary(context),
-                      ),
-                      title: Text(
-                        b.name,
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: AppTheme.textPrimary(context),
-                        ),
-                      ),
-                      subtitle: Text(
-                        "ID: ${b.id}",
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: AppTheme.textSecondary(context),
-                        ),
-                      ),
-                      trailing: isActive
-                          ? Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF2563EB),
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: const Text(
-                                "ACTIVE",
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 11,
-                                ),
-                              ),
-                            )
-                          : TextButton(
-                              onPressed: () {
-                                setState(() => _activeBatchId = b.id);
-                                _authService.setActiveBatchId(b.id);
-                                _loadCurrentSettings();
-                              },
-                              child: const Text("Switch to this Batch"),
-                            ),
-                    ),
-                  );
-                },
               );
             },
           ),
-        ],
-      ),
+        ),
+      ],
+    );
+  }
+
+  // ===========================================================================
+  // TAB 4: BATCHES
+  // ===========================================================================
+  Widget _buildBatchesTab() {
+    final Color surface = AppTheme.cardBg(context);
+    final Color fg = AppTheme.textPrimary(context);
+    final Color muted = AppTheme.textSecondary(context);
+
+    final List<BatchModel> displayBatches = _batches.isNotEmpty
+        ? _batches
+        : [
+            BatchModel(
+              id: AppConfig.defaultBatchId,
+              name: AppConfig.defaultBatchName,
+              createdAt: DateTime.now(),
+            ),
+          ];
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(18, 6, 18, 28),
+      children: [
+        _sectionCard(
+          title: "CREATE NEW BATCH",
+          child: Column(
+            children: [
+              TextField(
+                controller: _newBatchIdCtrl,
+                decoration: const InputDecoration(
+                  labelText: "Batch ID",
+                  hintText: "e.g. pharmd_sy_2026",
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _newBatchNameCtrl,
+                decoration: const InputDecoration(
+                  labelText: "Batch Name",
+                  hintText: "e.g. Second Year Pharm D",
+                ),
+              ),
+              const SizedBox(height: 14),
+              SizedBox(
+                width: double.infinity,
+                height: 48,
+                child: FilledButton.icon(
+                  onPressed: _isCreatingBatch ? null : _handleCreateBatch,
+                  icon: _isCreatingBatch
+                      ? ExpressiveLoader(
+                          size: 18,
+                          contained: false,
+                          color: surface,
+                        )
+                      : const Icon(Icons.add_rounded, size: 19),
+                  label:
+                      Text(_isCreatingBatch ? "Creating..." : "Create Batch"),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+        Text(
+          "REGISTERED BATCHES",
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 1.2,
+            color: muted,
+          ),
+        ),
+        const SizedBox(height: 10),
+        ...displayBatches.map((b) {
+          final bool isActive = (b.id == _activeBatchId);
+          return Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            decoration: BoxDecoration(
+              color: surface,
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(
+                color: isActive ? fg : AppTheme.hairline(context),
+                width: isActive ? 1.4 : 1.0,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  isActive ? Icons.check_circle_rounded : Icons.school_outlined,
+                  color: isActive ? fg : muted,
+                  size: 20,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        b.name,
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          color: fg,
+                        ),
+                      ),
+                      Text(
+                        b.id,
+                        style: TextStyle(fontSize: 11.5, color: muted),
+                      ),
+                    ],
+                  ),
+                ),
+                if (isActive)
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: fg,
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                    child: Text(
+                      "ACTIVE",
+                      style: TextStyle(
+                        color: surface,
+                        fontWeight: FontWeight.w900,
+                        fontSize: 10,
+                      ),
+                    ),
+                  )
+                else
+                  TextButton(
+                    onPressed: () {
+                      setState(() => _activeBatchId = b.id);
+                      _authService.setActiveBatchId(b.id);
+                      _subscribeToStudents();
+                      _loadCurrentSettings();
+                    },
+                    child: Text(
+                      "Switch",
+                      style: TextStyle(color: fg, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+              ],
+            ),
+          );
+        }),
+      ],
     );
   }
 
@@ -1324,334 +1346,242 @@ class _CrSettingsModalState extends State<CrSettingsModal>
   // TAB 5: BACKFILL PAST ATTENDANCE
   // ===========================================================================
   Widget _buildBackfillTab() {
-    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: _authService.getStudentsStream(batchId: _activeBatchId),
-      builder: (context, snapshot) {
-        List<StudentModel> students = [];
-        if (snapshot.hasData && snapshot.data!.docs.isNotEmpty) {
-          students = snapshot.data!.docs
-              .map((d) => StudentModel.fromMap(d.data(), d.id))
-              .toList();
-        } else if (_activeBatchId == AppConfig.defaultBatchId) {
-          students = AppConfig.initialRoster
-              .map((s) => StudentModel(
-                    rollNo: s.rollNo,
-                    prn: s.prn,
-                    fullName: s.fullName,
-                    shortName: s.shortName,
-                  ))
-              .toList();
-        }
+    final Color surface = AppTheme.cardBg(context);
+    final Color inner = AppTheme.innerBg(context);
+    final Color fg = AppTheme.textPrimary(context);
+    final Color muted = AppTheme.textSecondary(context);
 
-        for (final s in students) {
-          _attendedControllers.putIfAbsent(
-            s.rollNo,
-            () => TextEditingController(text: s.lecturesAttended.toString()),
-          );
-        }
+    if (!_studentsLoaded) {
+      return const Center(child: ExpressiveLoader(size: 52));
+    }
 
-        return Column(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: AppTheme.innerBg(context),
-                border: Border(bottom: BorderSide(color: AppTheme.borderColor(context))),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+    return Column(
+      children: [
+        Container(
+          margin: const EdgeInsets.fromLTRB(18, 4, 18, 10),
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: BorderRadius.circular(26),
+            border: Border.all(color: AppTheme.hairline(context)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
                 children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        "Lecture Totals & Backfill",
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 14.5,
-                          color: AppTheme.textPrimary(context),
-                        ),
-                      ),
-                      TextButton.icon(
-                        style: TextButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                          visualDensity: VisualDensity.compact,
-                        ),
-                        onPressed: () {
-                          final t = int.tryParse(_theoryHeldCtrl.text.trim()) ?? 0;
-                          final p = int.tryParse(_practicalHeldCtrl.text.trim()) ?? 0;
-                          setState(() {
-                            _totalHeldCtrl.text = (t + p).toString();
-                          });
-                        },
-                        icon: const Icon(Icons.calculate_rounded, size: 16, color: Color(0xFF2563EB)),
-                        label: const Text(
-                          "Auto-Sum",
-                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF2563EB)),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 4),
                   Text(
-                    "Customize total theory lectures and practical labs held. Values default to 0 and sync to config/cr_settings.",
-                    style: TextStyle(fontSize: 12, color: AppTheme.textSecondary(context)),
-                  ),
-                  const SizedBox(height: 12),
-
-                  // 2 Inputs Row: Theory Held + Practical Held
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: _theoryHeldCtrl,
-                          keyboardType: TextInputType.number,
-                          style: TextStyle(
-                            color: AppTheme.textPrimary(context),
-                            fontWeight: FontWeight.bold,
-                          ),
-                          decoration: InputDecoration(
-                            labelText: "Theory Held",
-                            labelStyle: TextStyle(
-                              color: AppTheme.textSecondary(context),
-                              fontSize: 11.5,
-                            ),
-                            prefixIcon: const Icon(
-                              Icons.menu_book_rounded,
-                              size: 18,
-                              color: Color(0xFF2563EB),
-                            ),
-                            filled: true,
-                            fillColor: AppTheme.cardBg(context),
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: TextField(
-                          controller: _practicalHeldCtrl,
-                          keyboardType: TextInputType.number,
-                          style: TextStyle(
-                            color: AppTheme.textPrimary(context),
-                            fontWeight: FontWeight.bold,
-                          ),
-                          decoration: InputDecoration(
-                            labelText: "Practical Held",
-                            labelStyle: TextStyle(
-                              color: AppTheme.textSecondary(context),
-                              fontSize: 11.5,
-                            ),
-                            prefixIcon: const Icon(
-                              Icons.science_rounded,
-                              size: 18,
-                              color: Color(0xFF8B5CF6),
-                            ),
-                            filled: true,
-                            fillColor: AppTheme.cardBg(context),
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-
-                  // Total Held + Set All Max row
-                  Row(
-                    children: [
-                      Expanded(
-                        flex: 3,
-                        child: TextField(
-                          controller: _totalHeldCtrl,
-                          keyboardType: TextInputType.number,
-                          style: TextStyle(
-                            color: AppTheme.textPrimary(context),
-                            fontWeight: FontWeight.bold,
-                          ),
-                          decoration: InputDecoration(
-                            labelText: "Total Past Lectures Held",
-                            labelStyle: TextStyle(
-                              color: AppTheme.textSecondary(context),
-                              fontSize: 11.5,
-                            ),
-                            prefixIcon: Icon(
-                              Icons.format_list_numbered_rounded,
-                              color: AppTheme.textSecondary(context),
-                              size: 18,
-                            ),
-                            filled: true,
-                            fillColor: AppTheme.cardBg(context),
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        flex: 2,
-                        child: OutlinedButton(
-                          style: OutlinedButton.styleFrom(
-                            side: BorderSide(color: AppTheme.borderColor(context)),
-                            padding: const EdgeInsets.symmetric(vertical: 14),
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                          ),
-                          onPressed: () {
-                            final totalText = _totalHeldCtrl.text.trim();
-                            setState(() {
-                              for (final s in students) {
-                                _attendedControllers[s.rollNo]?.text = totalText;
-                              }
-                            });
-                          },
-                          child: const Text(
-                            "Set All Max",
-                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-
-                  // Dedicated quick action: Update Held Totals Only
-                  OutlinedButton.icon(
-                    onPressed: _isUpdatingTotals ? null : _handleSaveLectureTotals,
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: const Color(0xFF2563EB),
-                      side: const BorderSide(color: Color(0xFF2563EB)),
-                      padding: const EdgeInsets.symmetric(vertical: 11),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    "PAST LECTURE TOTALS",
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1.2,
+                      color: muted,
                     ),
-                    icon: _isUpdatingTotals
-                        ? const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.sync_rounded, size: 16),
-                    label: Text(
-                      _isUpdatingTotals
-                          ? "UPDATING LECTURE TOTALS..."
-                          : "SAVE LECTURE TOTALS (CONFIG & BATCH)",
-                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 11.5),
+                  ),
+                  const Spacer(),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: () {
+                      final t = int.tryParse(_theoryHeldCtrl.text.trim()) ?? 0;
+                      final p =
+                          int.tryParse(_practicalHeldCtrl.text.trim()) ?? 0;
+                      setState(() {
+                        _totalHeldCtrl.text = (t + p).toString();
+                      });
+                    },
+                    child: Text(
+                      "Auto-Sum",
+                      style: TextStyle(
+                        color: fg,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 12,
+                      ),
                     ),
                   ),
                 ],
               ),
-            ),
-            Expanded(
-              child: ListView.separated(
-                padding: const EdgeInsets.all(12),
-                itemCount: students.length,
-                separatorBuilder: (_, __) =>
-                    Divider(color: AppTheme.borderColor(context), height: 1),
-                itemBuilder: (context, index) {
-                  final student = students[index];
-                  final ctrl = _attendedControllers[student.rollNo]!;
-
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
-                    child: Row(
-                      children: [
-                        CircleAvatar(
-                          radius: 16,
-                          backgroundColor: AppTheme.innerBg(context),
-                          child: Text(
-                            student.rollNo.toString().padLeft(2, '0'),
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.bold,
-                              color: AppTheme.textPrimary(context),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                student.fullName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 12.5,
-                                  color: AppTheme.textPrimary(context),
-                                ),
-                              ),
-                              Text(
-                                "PRN: ${student.prn}",
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: AppTheme.textSecondary(context),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        SizedBox(
-                          width: 85,
-                          child: TextField(
-                            controller: ctrl,
-                            keyboardType: TextInputType.number,
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 13,
-                              color: AppTheme.textPrimary(context),
-                            ),
-                            decoration: InputDecoration(
-                              labelText: "Attended",
-                              labelStyle: TextStyle(
-                                fontSize: 10,
-                                color: AppTheme.textSecondary(context),
-                              ),
-                              filled: true,
-                              fillColor: AppTheme.innerBg(context),
-                              contentPadding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-                            ),
-                          ),
-                        ),
-                      ],
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _theoryHeldCtrl,
+                      keyboardType: TextInputType.number,
+                      style: TextStyle(color: fg, fontWeight: FontWeight.w800),
+                      decoration:
+                          const InputDecoration(labelText: "Theory Held"),
                     ),
-                  );
-                },
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _practicalHeldCtrl,
+                      keyboardType: TextInputType.number,
+                      style: TextStyle(color: fg, fontWeight: FontWeight.w800),
+                      decoration:
+                          const InputDecoration(labelText: "Practical Held"),
+                    ),
+                  ),
+                ],
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.all(14),
-              child: Container(
-                width: double.infinity,
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    flex: 3,
+                    child: TextField(
+                      controller: _totalHeldCtrl,
+                      keyboardType: TextInputType.number,
+                      style: TextStyle(color: fg, fontWeight: FontWeight.w800),
+                      decoration:
+                          const InputDecoration(labelText: "Total Past Held"),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 2,
+                    child: OutlinedButton(
+                      onPressed: () {
+                        final totalText = _totalHeldCtrl.text.trim();
+                        setState(() {
+                          for (final s in _students) {
+                            _attendedControllers[s.rollNo]?.text = totalText;
+                          }
+                        });
+                      },
+                      child: const Text("All Max"),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: _isUpdatingTotals ? null : _handleSaveLectureTotals,
+                icon: _isUpdatingTotals
+                    ? ExpressiveLoader(size: 16, contained: false, color: fg)
+                    : const Icon(Icons.sync_rounded, size: 16),
+                label: Text(
+                  _isUpdatingTotals
+                      ? "Updating Totals..."
+                      : "Sync Held Totals Only",
+                ),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: ListView.separated(
+            padding: const EdgeInsets.fromLTRB(18, 2, 18, 12),
+            itemCount: _students.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 8),
+            itemBuilder: (context, index) {
+              final student = _students[index];
+              final ctrl = _attendedControllers.putIfAbsent(
+                student.rollNo,
+                () => TextEditingController(
+                  text: student.lecturesAttended.toString(),
+                ),
+              );
+
+              return Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                 decoration: BoxDecoration(
-                  gradient: AppTheme.primaryGradient,
-                  borderRadius: BorderRadius.circular(12),
+                  color: surface,
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: AppTheme.hairline(context)),
                 ),
-                child: ElevatedButton.icon(
-                  onPressed: _isSavingBackfill ? null : () => _saveBulkBackfill(students),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.transparent,
-                    shadowColor: Colors.transparent,
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(vertical: 16),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  icon: const Icon(Icons.check_circle_rounded),
-                  label: Text(
-                    _isSavingBackfill ? "SAVING BASELINE..." : "SAVE BACKFILL FOR BATCH",
-                    style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 14.5),
-                  ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        color: inner,
+                        borderRadius: BorderRadius.circular(11),
+                      ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        student.rollNo.toString().padLeft(2, '0'),
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w900,
+                          color: fg,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            student.fullName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13,
+                              color: fg,
+                            ),
+                          ),
+                          Text(
+                            "PRN ${student.prn}",
+                            style: TextStyle(fontSize: 11, color: muted),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    SizedBox(
+                      width: 84,
+                      child: TextField(
+                        controller: ctrl,
+                        keyboardType: TextInputType.number,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 14,
+                          color: fg,
+                        ),
+                        decoration: const InputDecoration(
+                          hintText: "0",
+                          contentPadding:
+                              EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
+              );
+            },
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(18, 6, 18, 16),
+          child: SizedBox(
+            width: double.infinity,
+            height: 54,
+            child: FilledButton.icon(
+              onPressed: _isSavingBackfill ? null : _saveBulkBackfill,
+              icon: _isSavingBackfill
+                  ? ExpressiveLoader(
+                      size: 20,
+                      contained: false,
+                      color: surface,
+                    )
+                  : const Icon(Icons.check_circle_outline_rounded),
+              label: Text(
+                _isSavingBackfill ? "Saving Baseline..." : "Save Past Records",
               ),
             ),
-          ],
-        );
-      },
+          ),
+        ),
+      ],
     );
   }
 }

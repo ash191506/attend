@@ -8,12 +8,14 @@ import 'package:share_plus/share_plus.dart';
 import '../config/app_config.dart';
 import '../config/app_theme.dart';
 import '../models/student_model.dart';
+import '../services/auth_device_service.dart';
+import '../widgets/expressive_loader.dart';
 
 class ExportCardDialog extends StatefulWidget {
   final String lectureName;
-  final String lectureType; // 'Theory' or 'Practical'
+  final String lectureType;
   final DateTime lectureDate;
-  final Map<String, dynamic> attendanceMap;
+  final FirestoreMap attendanceMap;
   final List<StudentModel>? roster;
 
   const ExportCardDialog({
@@ -37,7 +39,7 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
     setState(() => _isExporting = true);
     try {
       final Uint8List? imageBytes = await _screenshotController.capture(
-        pixelRatio: 2.5, // Crisp high-res export for WhatsApp
+        pixelRatio: 2.5,
       );
 
       if (imageBytes == null) {
@@ -63,7 +65,7 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          backgroundColor: const Color(0xFFEF4444),
+          backgroundColor: AppTheme.red(context),
           content: Text("Export error: $e"),
         ),
       );
@@ -76,7 +78,6 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
   Widget build(BuildContext context) {
     final bool isDark = AppTheme.isDark(context);
 
-    // Build roster from widget.roster or AppConfig.initialRoster or attendanceMap
     final List<StudentModel> fullRoster = [];
     if (widget.roster != null && widget.roster!.isNotEmpty) {
       fullRoster.addAll(widget.roster!);
@@ -109,205 +110,198 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
     }
 
     final int totalCount = fullRoster.length;
+    final double pct =
+        totalCount == 0 ? 100.0 : (presentStudents.length / totalCount) * 100.0;
     final String formattedDate =
         DateFormat('dd MMM yyyy').format(widget.lectureDate);
-    final String formattedDay = DateFormat('EEEE').format(widget.lectureDate);
-    final bool isPractical = (widget.lectureType == 'Practical');
+    final String formattedDay = DateFormat('EEE').format(widget.lectureDate);
+
+    final Color canvasBg =
+        isDark ? const Color(0xFF0A0A0C) : const Color(0xFFF6F6F8);
+    final Color sheetCard =
+        isDark ? const Color(0xFF141417) : const Color(0xFFFFFFFF);
+    final Color heroBg =
+        isDark ? const Color(0xFFF5F5F7) : const Color(0xFF0E0E11);
+    final Color heroFg =
+        isDark ? const Color(0xFF09090B) : const Color(0xFFFFFFFF);
+    final Color fg = isDark ? const Color(0xFFF7F7F8) : const Color(0xFF09090B);
+    final Color muted =
+        isDark ? const Color(0xFF9A9AA3) : const Color(0xFF63636E);
+    final Color green =
+        isDark ? const Color(0xFF34D399) : const Color(0xFF059669);
+    final Color red =
+        isDark ? const Color(0xFFFB7185) : const Color(0xFFE11D48);
+    final Color hairline = isDark
+        ? Colors.white.withValues(alpha: 0.08)
+        : Colors.black.withValues(alpha: 0.07);
 
     return Dialog(
       backgroundColor: AppTheme.cardBg(context),
-      insetPadding: const EdgeInsets.all(12),
+      insetPadding: const EdgeInsets.all(14),
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
-        side: BorderSide(color: AppTheme.borderColor(context)),
+        borderRadius: BorderRadius.circular(30),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // Top Action Bar
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 12, 8),
+            padding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 Text(
-                  "1-Pager Attendance Preview",
+                  "Export Report",
                   style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 16,
-                    color: AppTheme.textPrimary(context),
+                    fontWeight: FontWeight.w900,
+                    fontSize: 18,
+                    letterSpacing: -0.4,
+                    color: fg,
                   ),
                 ),
+                const Spacer(),
                 IconButton(
-                  icon: Icon(Icons.close, color: AppTheme.textSecondary(context)),
+                  icon: Icon(Icons.close_rounded, color: muted),
                   onPressed: () => Navigator.pop(context),
                 ),
               ],
             ),
           ),
-
-          // Scrollable Preview of the 1-Pager Graphic
           Flexible(
             child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
               child: Screenshot(
                 controller: _screenshotController,
                 child: Container(
                   width: 520,
                   padding: const EdgeInsets.all(20),
                   decoration: BoxDecoration(
-                    color: isDark ? const Color(0xFF000000) : const Color(0xFFFFFFFF),
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(
-                      color: isDark ? const Color(0xFF262629) : const Color(0xFFE2E8F0),
-                      width: 1.5,
-                    ),
+                    color: canvasBg,
+                    borderRadius: BorderRadius.circular(28),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      // HEADER BANNER (Executive 2-shade Blue Gradient)
                       Container(
-                        padding: const EdgeInsets.all(16),
+                        padding: const EdgeInsets.all(20),
                         decoration: BoxDecoration(
-                          gradient: AppTheme.primaryGradient,
-                          borderRadius: BorderRadius.circular(14),
-                          boxShadow: [
-                            BoxShadow(
-                              color: const Color(0xFF2563EB).withValues(alpha: 0.25),
-                              blurRadius: 10,
-                              offset: const Offset(0, 4),
-                            ),
-                          ],
-                        ),
-                        child: Column(
-                          children: [
-                            const Text(
-                              AppConfig.appTitle,
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w900,
-                                fontSize: 18,
-                                letterSpacing: 0.8,
-                              ),
-                            ),
-                            const SizedBox(height: 3),
-                            const Text(
-                              "${AppConfig.appSubtitle} • Attendance Report",
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w600,
-                                fontSize: 13,
-                              ),
-                            ),
-                            const Divider(color: Colors.white24, height: 18),
-                            Wrap(
-                              spacing: 12,
-                              runSpacing: 6,
-                              alignment: WrapAlignment.center,
-                              children: [
-                                _infoChip(
-                                  Icons.menu_book_rounded,
-                                  widget.lectureName,
-                                  Colors.white,
-                                ),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 2,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: isPractical
-                                        ? const Color(0xFF8B5CF6)
-                                        : const Color(0xFF10B981),
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
-                                  child: Text(
-                                    "[${widget.lectureType.toUpperCase()}]",
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.w900,
-                                      fontSize: 11.5,
-                                    ),
-                                  ),
-                                ),
-                                _infoChip(
-                                  Icons.calendar_today_rounded,
-                                  "$formattedDate ($formattedDay)",
-                                  Colors.white,
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 10),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.25),
-                                borderRadius: BorderRadius.circular(20),
-                                border: Border.all(color: Colors.white24),
-                              ),
-                              child: Text(
-                                "Present: ${presentStudents.length}  |  Absent: ${absentStudents.length}  |  Total: $totalCount",
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w900,
-                                  fontSize: 12.5,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-
-                      // SECTION 1: PRESENT STUDENTS (GREEN CONTAINER)
-                      Container(
-                        padding: const EdgeInsets.all(14),
-                        decoration: BoxDecoration(
-                          color: isDark
-                              ? const Color(0xFF064E3B).withValues(alpha: 0.35)
-                              : const Color(0xFFECFDF5),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: const Color(0xFF10B981),
-                            width: 1.5,
-                          ),
+                          color: heroBg,
+                          borderRadius: BorderRadius.circular(24),
                         ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Row(
                               children: [
-                                const Icon(
-                                  Icons.check_circle_rounded,
-                                  color: Color(0xFF10B981),
-                                  size: 18,
-                                ),
-                                const SizedBox(width: 6),
                                 Text(
-                                  "PRESENT STUDENTS (${presentStudents.length})",
-                                  style: const TextStyle(
-                                    color: Color(0xFF10B981),
-                                    fontWeight: FontWeight.w900,
-                                    fontSize: 13,
-                                    letterSpacing: 0.5,
+                                  AppConfig.appTitle.toUpperCase(),
+                                  style: TextStyle(
+                                    color: heroFg.withValues(alpha: 0.65),
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 11,
+                                    letterSpacing: 1.4,
+                                  ),
+                                ),
+                                const Spacer(),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 10, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: heroFg.withValues(alpha: 0.12),
+                                    borderRadius: BorderRadius.circular(99),
+                                  ),
+                                  child: Text(
+                                    widget.lectureType.toUpperCase(),
+                                    style: TextStyle(
+                                      color: heroFg,
+                                      fontWeight: FontWeight.w800,
+                                      fontSize: 10.5,
+                                      letterSpacing: 0.8,
+                                    ),
                                   ),
                                 ),
                               ],
                             ),
-                            const SizedBox(height: 10),
+                            const SizedBox(height: 8),
+                            Text(
+                              widget.lectureName,
+                              style: TextStyle(
+                                color: heroFg,
+                                fontWeight: FontWeight.w900,
+                                fontSize: 24,
+                                letterSpacing: -0.7,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              "${AppConfig.appSubtitle}  •  $formattedDay, $formattedDate",
+                              style: TextStyle(
+                                color: heroFg.withValues(alpha: 0.68),
+                                fontWeight: FontWeight.w600,
+                                fontSize: 12,
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            Row(
+                              children: [
+                                _summaryMetric(
+                                  "Present",
+                                  "${presentStudents.length}",
+                                  heroFg,
+                                ),
+                                const SizedBox(width: 10),
+                                _summaryMetric(
+                                  "Absent",
+                                  "${absentStudents.length}",
+                                  heroFg,
+                                ),
+                                const SizedBox(width: 10),
+                                _summaryMetric(
+                                  "Turnout",
+                                  "${pct.toStringAsFixed(0)}%",
+                                  heroFg,
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: sheetCard,
+                          borderRadius: BorderRadius.circular(22),
+                          border: Border.all(color: hairline),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Container(
+                                  width: 8,
+                                  height: 8,
+                                  decoration: BoxDecoration(
+                                    color: green,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  "PRESENT (${presentStudents.length})",
+                                  style: TextStyle(
+                                    color: green,
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 11.5,
+                                    letterSpacing: 1.0,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 12),
                             if (presentStudents.isEmpty)
                               Text(
                                 "None marked present.",
-                                style: TextStyle(
-                                  color: isDark ? Colors.white54 : const Color(0xFF64748B),
-                                  fontSize: 12,
-                                ),
+                                style: TextStyle(color: muted, fontSize: 12),
                               )
                             else
                               Wrap(
@@ -318,21 +312,17 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
                                       s.rollNo.toString().padLeft(2, '0');
                                   return Container(
                                     padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
+                                      horizontal: 10,
                                       vertical: 5,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: isDark ? const Color(0xFF065F46) : const Color(0xFF10B981),
-                                      borderRadius: BorderRadius.circular(7),
-                                      border: Border.all(
-                                        color: const Color(0xFF34D399),
-                                        width: 0.8,
-                                      ),
+                                      color: green.withValues(alpha: 0.14),
+                                      borderRadius: BorderRadius.circular(99),
                                     ),
                                     child: Text(
-                                      "$rNo. ${s.shortName}",
-                                      style: const TextStyle(
-                                        color: Colors.white,
+                                      "$rNo · ${s.shortName}",
+                                      style: TextStyle(
+                                        color: fg,
                                         fontWeight: FontWeight.w700,
                                         fontSize: 11,
                                       ),
@@ -343,51 +333,47 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
                           ],
                         ),
                       ),
-                      const SizedBox(height: 14),
-
-                      // SECTION 2: ABSENT STUDENTS (RED CONTAINER)
+                      const SizedBox(height: 12),
                       Container(
-                        padding: const EdgeInsets.all(14),
+                        padding: const EdgeInsets.all(16),
                         decoration: BoxDecoration(
-                          color: isDark
-                              ? const Color(0xFF7F1D1D).withValues(alpha: 0.35)
-                              : const Color(0xFFFEF2F2),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: const Color(0xFFEF4444),
-                            width: 1.5,
-                          ),
+                          color: sheetCard,
+                          borderRadius: BorderRadius.circular(22),
+                          border: Border.all(color: hairline),
                         ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Row(
                               children: [
-                                const Icon(
-                                  Icons.cancel_rounded,
-                                  color: Color(0xFFEF4444),
-                                  size: 18,
+                                Container(
+                                  width: 8,
+                                  height: 8,
+                                  decoration: BoxDecoration(
+                                    color: red,
+                                    shape: BoxShape.circle,
+                                  ),
                                 ),
-                                const SizedBox(width: 6),
+                                const SizedBox(width: 8),
                                 Text(
-                                  "ABSENT STUDENTS (${absentStudents.length})",
-                                  style: const TextStyle(
-                                    color: Color(0xFFEF4444),
-                                    fontWeight: FontWeight.w900,
-                                    fontSize: 13,
-                                    letterSpacing: 0.5,
+                                  "ABSENT (${absentStudents.length})",
+                                  style: TextStyle(
+                                    color: red,
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 11.5,
+                                    letterSpacing: 1.0,
                                   ),
                                 ),
                               ],
                             ),
-                            const SizedBox(height: 10),
+                            const SizedBox(height: 12),
                             if (absentStudents.isEmpty)
-                              const Text(
-                                "100% Attendance! Zero absentees 🎉",
+                              Text(
+                                "100% Attendance — zero absentees 🎉",
                                 style: TextStyle(
-                                  color: Color(0xFF10B981),
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.bold,
+                                  color: green,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
                                 ),
                               )
                             else
@@ -399,21 +385,17 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
                                       s.rollNo.toString().padLeft(2, '0');
                                   return Container(
                                     padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
+                                      horizontal: 10,
                                       vertical: 5,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: isDark ? const Color(0xFF991B1B) : const Color(0xFFEF4444),
-                                      borderRadius: BorderRadius.circular(7),
-                                      border: Border.all(
-                                        color: const Color(0xFFF87171),
-                                        width: 0.8,
-                                      ),
+                                      color: red.withValues(alpha: 0.14),
+                                      borderRadius: BorderRadius.circular(99),
                                     ),
                                     child: Text(
-                                      "$rNo. ${s.shortName}",
-                                      style: const TextStyle(
-                                        color: Colors.white,
+                                      "$rNo · ${s.shortName}",
+                                      style: TextStyle(
+                                        color: red,
                                         fontWeight: FontWeight.w700,
                                         fontSize: 11,
                                       ),
@@ -430,52 +412,24 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
               ),
             ),
           ),
-
-          // Share to WhatsApp Button
           Padding(
             padding: const EdgeInsets.all(16),
-            child: Container(
+            child: SizedBox(
               width: double.infinity,
-              decoration: BoxDecoration(
-                gradient: AppTheme.primaryGradient,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: ElevatedButton.icon(
+              height: 52,
+              child: FilledButton.icon(
                 onPressed: _isExporting ? null : _captureAndShareImage,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.transparent,
-                  shadowColor: Colors.transparent,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 24,
-                    vertical: 16,
-                  ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
                 icon: _isExporting
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
+                    ? ExpressiveLoader(
+                        size: 20,
+                        contained: false,
+                        color: AppTheme.cardBg(context),
                       )
-                    : const Icon(Icons.share_rounded),
-                label: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    _isExporting
-                        ? "GENERATING HIGH-RES PNG..."
-                        : "SHARE 1-PAGER IMAGE TO WHATSAPP",
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w900,
-                      fontSize: 14,
-                      letterSpacing: 0.5,
-                    ),
-                  ),
+                    : const Icon(Icons.share_rounded, size: 19),
+                label: Text(
+                  _isExporting
+                      ? "Generating Image..."
+                      : "Share Report to WhatsApp",
                 ),
               ),
             ),
@@ -485,21 +439,38 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
     );
   }
 
-  Widget _infoChip(IconData icon, String text, Color color) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(icon, size: 15, color: color),
-        const SizedBox(width: 5),
-        Text(
-          text,
-          style: TextStyle(
-            color: color,
-            fontWeight: FontWeight.bold,
-            fontSize: 12.5,
-          ),
+  Widget _summaryMetric(String label, String value, Color heroFg) {
+    return Expanded(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: heroFg.withValues(alpha: 0.08),
+          borderRadius: BorderRadius.circular(16),
         ),
-      ],
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              value,
+              style: TextStyle(
+                color: heroFg,
+                fontWeight: FontWeight.w900,
+                fontSize: 18,
+                letterSpacing: -0.5,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+            Text(
+              label,
+              style: TextStyle(
+                color: heroFg.withValues(alpha: 0.62),
+                fontWeight: FontWeight.w600,
+                fontSize: 11,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

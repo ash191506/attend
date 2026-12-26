@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
@@ -6,6 +7,7 @@ import '../config/app_theme.dart';
 import '../models/student_model.dart';
 import '../services/attendance_service.dart';
 import '../services/auth_device_service.dart';
+import '../widgets/expressive_loader.dart';
 import 'export_card_widget.dart';
 
 class CrAttendanceScreen extends StatefulWidget {
@@ -31,18 +33,27 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
   final AttendanceService _attendanceService = AttendanceService();
   final AuthDeviceService _authService = AuthDeviceService();
 
+  late Stream<QuerySnapshot> _activePollStream;
+  late Stream<QuerySnapshot> _rootActivePollStream;
+  late Stream<QuerySnapshot> _historyStream;
+  late Stream<QuerySnapshot> _rootHistoryStream;
+
+  // Shared live roster across Roll Call & History tabs
+  StreamSubscription<QuerySnapshot<FirestoreMap>>? _studentsSub;
+  List<StudentModel> _students = [];
+
   // Mode 1: Automatic Live Poll Controls
   final TextEditingController _pollLectureCtrl =
       TextEditingController(text: "HAP");
-  String _selectedLectureType = 'Theory'; // 'Theory' or 'Practical'
-  int _selectedDurationSeconds = 300; // Default 5 Mins (300s)
-  bool _geofenceEnabled = true; // ON by default
+  String _selectedLectureType = 'Theory';
+  int _selectedDurationSeconds = 300;
+  bool _geofenceEnabled = true;
   bool _isStartingPoll = false;
 
   // Mode 2: Manual Roll Call Controls
   final TextEditingController _manualLectureCtrl =
       TextEditingController(text: "Pharmaceutics");
-  String _manualLectureType = 'Theory'; // 'Theory' or 'Practical'
+  String _manualLectureType = 'Theory';
   DateTime _manualLectureDate = DateTime.now();
   final Map<int, bool> _manualRollCallMap = {};
   bool _isSavingManual = false;
@@ -51,10 +62,80 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
   void initState() {
     super.initState();
     _modeTabController = TabController(length: 3, vsync: this);
+    _initStreams();
+  }
+
+  void _initStreams() {
+    _activePollStream = _db
+        .collection('batches')
+        .doc(widget.batchId)
+        .collection('polls')
+        .where('isActive', isEqualTo: true)
+        .limit(1)
+        .snapshots();
+
+    _rootActivePollStream = _db
+        .collection('polls')
+        .where('isActive', isEqualTo: true)
+        .limit(1)
+        .snapshots();
+
+    _historyStream = _db
+        .collection('batches')
+        .doc(widget.batchId)
+        .collection('polls')
+        .orderBy('createdAt', descending: true)
+        .limit(30)
+        .snapshots();
+
+    _rootHistoryStream = _db
+        .collection('polls')
+        .orderBy('createdAt', descending: true)
+        .limit(30)
+        .snapshots();
+
+    _studentsSub?.cancel();
+    _studentsSub =
+        _authService.getStudentsStream(batchId: widget.batchId).listen(
+      (snap) {
+        List<StudentModel> loaded = [];
+        if (snap.docs.isNotEmpty) {
+          loaded = snap.docs
+              .map((d) => StudentModel.fromMap(d.data(), d.id))
+              .toList();
+        } else if (widget.batchId == AppConfig.defaultBatchId) {
+          loaded = AppConfig.initialRoster
+              .map((s) => StudentModel(
+                    rollNo: s.rollNo,
+                    prn: s.prn,
+                    fullName: s.fullName,
+                    shortName: s.shortName,
+                    isCR: s.isCR,
+                  ))
+              .toList();
+        }
+        for (final s in loaded) {
+          _manualRollCallMap.putIfAbsent(s.rollNo, () => true);
+        }
+        if (mounted) {
+          setState(() => _students = loaded);
+        }
+      },
+      onError: (_) {},
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant CrAttendanceScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.batchId != widget.batchId) {
+      _initStreams();
+    }
   }
 
   @override
   void dispose() {
+    _studentsSub?.cancel();
     _modeTabController.dispose();
     _pollLectureCtrl.dispose();
     _manualLectureCtrl.dispose();
@@ -65,7 +146,7 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
     required String lectureName,
     required String lectureType,
     required DateTime date,
-    required Map<String, dynamic> attendanceMap,
+    required FirestoreMap attendanceMap,
     List<StudentModel>? roster,
   }) {
     showDialog(
@@ -98,9 +179,13 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          backgroundColor: const Color(0xFF10B981),
+          backgroundColor: AppTheme.green(context),
           content: Text(
-            "📢 Live Poll Started for $subject [$_selectedLectureType]! You (Roll ${widget.hostCrRollNo}) are auto-marked Present.",
+            "Live Poll started for $subject ($_selectedLectureType). Roll ${widget.hostCrRollNo} auto-marked Present.",
+            style: const TextStyle(
+              fontWeight: FontWeight.w700,
+              color: Colors.white,
+            ),
           ),
         ),
       );
@@ -108,7 +193,7 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          backgroundColor: const Color(0xFFEF4444),
+          backgroundColor: AppTheme.red(context),
           content: Text("$e"),
         ),
       );
@@ -121,7 +206,6 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
     final String subject = _manualLectureCtrl.text.trim();
     if (subject.isEmpty) return;
 
-    // Ensure all students have a key in map
     for (final s in students) {
       _manualRollCallMap.putIfAbsent(s.rollNo, () => true);
     }
@@ -139,15 +223,18 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
       );
 
       if (!mounted) return;
-      final Map<String, dynamic> exportMap = {
+      final FirestoreMap exportMap = {
         for (final entry in _manualRollCallMap.entries)
           entry.key.toString(): entry.value
       };
 
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          backgroundColor: Color(0xFF10B981),
-          content: Text("✅ Manual Roll Call Saved & Finalized!"),
+        SnackBar(
+          backgroundColor: AppTheme.green(context),
+          content: const Text(
+            "Manual Roll Call saved and finalized.",
+            style: TextStyle(fontWeight: FontWeight.w700, color: Colors.white),
+          ),
         ),
       );
 
@@ -162,7 +249,7 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          backgroundColor: const Color(0xFFEF4444),
+          backgroundColor: AppTheme.red(context),
           content: Text("$e"),
         ),
       );
@@ -172,55 +259,53 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
   }
 
   Future<void> _confirmDeletePoll(String pollId, String lectureName) async {
+    final Color fg = AppTheme.textPrimary(context);
+    final Color muted = AppTheme.textSecondary(context);
+    final Color red = AppTheme.red(context);
+
     final bool? confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: AppTheme.cardBg(ctx),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: AppTheme.borderColor(ctx)),
-        ),
         title: Row(
           children: [
-            const Icon(Icons.delete_forever_rounded, color: Color(0xFFEF4444)),
-            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: red.withValues(alpha: 0.14),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(Icons.delete_outline_rounded, color: red, size: 20),
+            ),
+            const SizedBox(width: 12),
             Expanded(
               child: Text(
-                "Delete Attendance Record?",
+                "Delete Record?",
                 style: TextStyle(
-                  color: AppTheme.textPrimary(ctx),
-                  fontWeight: FontWeight.bold,
-                  fontSize: 16.5,
+                  color: fg,
+                  fontWeight: FontWeight.w800,
+                  fontSize: 18,
+                  letterSpacing: -0.3,
                 ),
               ),
             ),
           ],
         ),
         content: Text(
-          "Delete this attendance record? Student total and Theory/Practical counts will be rolled back automatically.",
-          style: TextStyle(
-            color: AppTheme.textSecondary(ctx),
-            fontSize: 13.5,
-          ),
+          "Delete \"$lectureName\"? Student total and Theory/Practical counts will roll back automatically.",
+          style: TextStyle(color: muted, fontSize: 13.5, height: 1.45),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: Text(
-              "Cancel",
-              style: TextStyle(color: AppTheme.textSecondary(ctx)),
-            ),
+            child: Text("Cancel", style: TextStyle(color: muted)),
           ),
-          ElevatedButton(
+          FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFFEF4444),
+            style: FilledButton.styleFrom(
+              backgroundColor: red,
               foregroundColor: Colors.white,
             ),
-            child: const Text(
-              "Delete Record",
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
+            child: const Text("Delete"),
           ),
         ],
       ),
@@ -234,10 +319,12 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
         );
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            backgroundColor: Color(0xFF10B981),
-            content: Text(
-              "✅ Attendance record deleted and student stats rolled back successfully.",
+          SnackBar(
+            backgroundColor: AppTheme.green(context),
+            content: const Text(
+              "Record deleted and attendance stats rolled back.",
+              style:
+                  TextStyle(fontWeight: FontWeight.w700, color: Colors.white),
             ),
           ),
         );
@@ -245,7 +332,7 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            backgroundColor: const Color(0xFFEF4444),
+            backgroundColor: AppTheme.red(context),
             content: Text("Error deleting record: $e"),
           ),
         );
@@ -255,25 +342,47 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
 
   @override
   Widget build(BuildContext context) {
+    final Color surface = AppTheme.cardBg(context);
+    final Color fg = AppTheme.textPrimary(context);
+    final Color muted = AppTheme.textSecondary(context);
+
     return Column(
       children: [
-        Container(
-          color: AppTheme.cardBg(context),
-          child: TabBar(
-            controller: _modeTabController,
-            indicatorColor: const Color(0xFF2563EB),
-            indicatorWeight: 3,
-            labelColor: const Color(0xFF2563EB),
-            unselectedLabelColor: AppTheme.textSecondary(context),
-            labelStyle: const TextStyle(
-              fontWeight: FontWeight.bold,
-              fontSize: 13,
+        Padding(
+          padding: const EdgeInsets.fromLTRB(18, 6, 18, 10),
+          child: Container(
+            height: 48,
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(
+              color: surface,
+              borderRadius: BorderRadius.circular(99),
+              border: Border.all(color: AppTheme.hairline(context)),
             ),
-            tabs: const [
-              Tab(icon: Icon(Icons.podcasts_rounded), text: "1. Live Poll"),
-              Tab(icon: Icon(Icons.checklist_rtl_rounded), text: "2. Roll Call"),
-              Tab(icon: Icon(Icons.history_edu_rounded), text: "3. History/Edit"),
-            ],
+            child: TabBar(
+              controller: _modeTabController,
+              dividerColor: Colors.transparent,
+              indicatorSize: TabBarIndicatorSize.tab,
+              indicator: BoxDecoration(
+                color: fg,
+                borderRadius: BorderRadius.circular(99),
+              ),
+              labelColor: surface,
+              unselectedLabelColor: muted,
+              labelStyle: const TextStyle(
+                fontWeight: FontWeight.w800,
+                fontSize: 12.5,
+                letterSpacing: -0.1,
+              ),
+              unselectedLabelStyle: const TextStyle(
+                fontWeight: FontWeight.w600,
+                fontSize: 12.5,
+              ),
+              tabs: const [
+                Tab(text: "Live Poll"),
+                Tab(text: "Roll Call"),
+                Tab(text: "History"),
+              ],
+            ),
           ),
         ),
         Expanded(
@@ -290,403 +399,344 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
     );
   }
 
+  Widget _buildLectureTypeToggle({
+    required String value,
+    required ValueChanged<String> onChanged,
+  }) {
+    final Color inner = AppTheme.innerBg(context);
+    final Color fg = AppTheme.textPrimary(context);
+    final Color card = AppTheme.cardBg(context);
+    final Color muted = AppTheme.textSecondary(context);
+
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: inner,
+        borderRadius: BorderRadius.circular(99),
+      ),
+      child: Row(
+        children: ['Theory', 'Practical'].map((type) {
+          final bool selected = value == type;
+          final bool isTheory = type == 'Theory';
+          return Expanded(
+            child: GestureDetector(
+              onTap: () => onChanged(type),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                decoration: BoxDecoration(
+                  color: selected ? fg : Colors.transparent,
+                  borderRadius: BorderRadius.circular(99),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      isTheory
+                          ? Icons.menu_book_rounded
+                          : Icons.science_rounded,
+                      size: 15,
+                      color: selected ? card : muted,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      isTheory ? "Theory" : "Practical",
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 13,
+                        color: selected ? card : muted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+
   // ===========================================================================
   // TAB 1: AUTOMATIC LIVE POLL MODE
   // ===========================================================================
   Widget _buildAutoLivePollTab() {
     final bool isDark = AppTheme.isDark(context);
+    final Color surface = AppTheme.cardBg(context);
+    final Color inner = AppTheme.innerBg(context);
+    final Color fg = AppTheme.textPrimary(context);
+    final Color muted = AppTheme.textSecondary(context);
+    final double bottomInset = MediaQuery.of(context).padding.bottom;
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Container(
-            padding: const EdgeInsets.all(18),
-            decoration: BoxDecoration(
-              color: AppTheme.cardBg(context),
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(color: AppTheme.borderColor(context)),
-              boxShadow: [
-                BoxShadow(
-                  color: isDark
-                      ? Colors.black.withValues(alpha: 0.3)
-                      : const Color(0xFF64748B).withValues(alpha: 0.08),
-                  blurRadius: 14,
-                  offset: const Offset(0, 6),
-                ),
-              ],
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // 2-SEGMENT TOGGLE: [ Theory Lecture | Practical Lab ] (Requirement 2)
-                Text(
-                  "Lecture Type",
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13,
-                    color: AppTheme.textSecondary(context),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Container(
-                  decoration: BoxDecoration(
-                    color: AppTheme.innerBg(context),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: AppTheme.borderColor(context)),
-                  ),
-                  padding: const EdgeInsets.all(4),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: GestureDetector(
-                          onTap: () => setState(() => _selectedLectureType = 'Theory'),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(vertical: 10),
-                            decoration: BoxDecoration(
-                              color: _selectedLectureType == 'Theory'
-                                  ? const Color(0xFF2563EB)
-                                  : Colors.transparent,
-                              borderRadius: BorderRadius.circular(9),
-                            ),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(
-                                  Icons.menu_book_rounded,
-                                  size: 16,
-                                  color: _selectedLectureType == 'Theory'
-                                      ? Colors.white
-                                      : AppTheme.textSecondary(context),
-                                ),
-                                const SizedBox(width: 6),
-                                Text(
-                                  "Theory Lecture",
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 13,
-                                    color: _selectedLectureType == 'Theory'
-                                        ? Colors.white
-                                        : AppTheme.textSecondary(context),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                      Expanded(
-                        child: GestureDetector(
-                          onTap: () => setState(() => _selectedLectureType = 'Practical'),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(vertical: 10),
-                            decoration: BoxDecoration(
-                              color: _selectedLectureType == 'Practical'
-                                  ? const Color(0xFF8B5CF6)
-                                  : Colors.transparent,
-                              borderRadius: BorderRadius.circular(9),
-                            ),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(
-                                  Icons.science_rounded,
-                                  size: 16,
-                                  color: _selectedLectureType == 'Practical'
-                                      ? Colors.white
-                                      : AppTheme.textSecondary(context),
-                                ),
-                                const SizedBox(width: 6),
-                                Text(
-                                  "Practical Lab",
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 13,
-                                    color: _selectedLectureType == 'Practical'
-                                        ? Colors.white
-                                        : AppTheme.textSecondary(context),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 16),
+    return ListView(
+      padding: EdgeInsets.fromLTRB(18, 4, 18, bottomInset + 104),
+      children: [
+        StreamBuilder<QuerySnapshot>(
+          stream: _activePollStream,
+          builder: (context, snap) {
+            QueryDocumentSnapshot? activeDoc;
+            if (snap.hasData && snap.data!.docs.isNotEmpty) {
+              activeDoc = snap.data!.docs.first;
+            }
 
-                Text(
-                  "Lecture / Subject Name",
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: AppTheme.textSecondary(context),
-                  ),
+            if (activeDoc == null &&
+                widget.batchId == AppConfig.defaultBatchId) {
+              return StreamBuilder<QuerySnapshot>(
+                stream: _rootActivePollStream,
+                builder: (context, rootSnap) {
+                  if (rootSnap.hasData && rootSnap.data!.docs.isNotEmpty) {
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 14),
+                      child: _renderActivePollCard(
+                          rootSnap.data!.docs.first, isDark),
+                    );
+                  }
+                  return const SizedBox.shrink();
+                },
+              );
+            }
+
+            if (activeDoc == null) {
+              return const SizedBox.shrink();
+            }
+
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 14),
+              child: _renderActivePollCard(activeDoc, isDark),
+            );
+          },
+        ),
+        Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: BorderRadius.circular(30),
+            border: Border.all(color: AppTheme.hairline(context)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                "LECTURE TYPE",
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 1.2,
+                  color: muted,
                 ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: _pollLectureCtrl,
-                  style: TextStyle(color: AppTheme.textPrimary(context)),
-                  decoration: InputDecoration(
-                    hintText: "Enter Subject Name",
-                    hintStyle: TextStyle(
-                      color: AppTheme.textSecondary(context).withValues(alpha: 0.6),
-                    ),
-                    prefixIcon: Icon(
-                      Icons.school_rounded,
-                      color: AppTheme.textSecondary(context),
-                    ),
-                    filled: true,
-                    fillColor: AppTheme.innerBg(context),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide(color: AppTheme.borderColor(context)),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide(color: AppTheme.borderColor(context)),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      borderSide: const BorderSide(
-                        color: Color(0xFF2563EB),
-                        width: 1.5,
+              ),
+              const SizedBox(height: 10),
+              _buildLectureTypeToggle(
+                value: _selectedLectureType,
+                onChanged: (v) => setState(() => _selectedLectureType = v),
+              ),
+              const SizedBox(height: 20),
+              Text(
+                "SUBJECT",
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 1.2,
+                  color: muted,
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _pollLectureCtrl,
+                style: TextStyle(color: fg, fontWeight: FontWeight.w700),
+                decoration: const InputDecoration(
+                  hintText: "Enter Subject Name",
+                  prefixIcon: Icon(Icons.school_outlined, size: 20),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: AppConfig.pharmDSubjects.map((subj) {
+                  final bool isSelected = _pollLectureCtrl.text.trim() == subj;
+                  return GestureDetector(
+                    onTap: () => setState(() => _pollLectureCtrl.text = subj),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: isSelected ? fg : inner,
+                        borderRadius: BorderRadius.circular(99),
                       ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: AppConfig.pharmDSubjects.map((subj) {
-                    return ActionChip(
-                      label: Text(
+                      child: Text(
                         subj,
                         style: TextStyle(
                           fontSize: 12,
-                          color: AppTheme.textPrimary(context),
-                          fontWeight: FontWeight.w600,
+                          fontWeight: FontWeight.w700,
+                          color: isSelected ? surface : fg,
                         ),
                       ),
-                      backgroundColor: AppTheme.innerBg(context),
-                      side: BorderSide(color: AppTheme.borderColor(context)),
-                      onPressed: () {
-                        setState(() => _pollLectureCtrl.text = subj);
-                      },
-                    );
-                  }).toList(),
+                    ),
+                  );
+                }).toList(),
+              ),
+              const SizedBox(height: 20),
+              Text(
+                "DURATION",
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 1.2,
+                  color: muted,
                 ),
-                const SizedBox(height: 18),
-                Text(
-                  "Poll Countdown Timer",
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: AppTheme.textSecondary(context),
-                  ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  _timerPill("5m", 300),
+                  const SizedBox(width: 8),
+                  _timerPill("10m", 600),
+                  const SizedBox(width: 8),
+                  _timerPill("15m", 900),
+                  const SizedBox(width: 8),
+                  _timerPill("30m", 1800),
+                ],
+              ),
+              const SizedBox(height: 18),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                decoration: BoxDecoration(
+                  color: inner,
+                  borderRadius: BorderRadius.circular(20),
                 ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    _timerChip("5 Mins", 300),
-                    _timerChip("10 Mins", 600),
-                    _timerChip("15 Mins", 900),
-                    _timerChip("30 Mins", 1800),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                SwitchListTile(
+                child: SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  activeThumbColor: const Color(0xFF2563EB),
+                  activeThumbColor: surface,
+                  activeTrackColor: AppTheme.green(context),
                   title: Text(
-                    "Enforce 250m College Geofence",
+                    "250m College Geofence",
                     style: TextStyle(
-                      fontWeight: FontWeight.bold,
+                      fontWeight: FontWeight.w700,
                       fontSize: 14,
-                      color: AppTheme.textPrimary(context),
+                      color: fg,
                     ),
                   ),
                   subtitle: Text(
-                    "ON by default. Covers all wings and labs within 250m radius.",
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: AppTheme.textSecondary(context),
-                    ),
+                    "Verifies GPS within campus wings & labs",
+                    style: TextStyle(fontSize: 12, color: muted),
                   ),
                   value: _geofenceEnabled,
                   onChanged: (val) => setState(() => _geofenceEnabled = val),
                 ),
-                const SizedBox(height: 12),
-                Container(
-                  decoration: BoxDecoration(
-                    gradient: AppTheme.primaryGradient,
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: ElevatedButton.icon(
-                    onPressed: _isStartingPoll ? null : _handleStartLivePoll,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.transparent,
-                      shadowColor: Colors.transparent,
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 24,
-                        vertical: 16,
-                      ),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                    ),
-                    icon: const Icon(Icons.rocket_launch_rounded),
-                    label: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Text(
-                        _isStartingPoll
-                            ? "STARTING POLL..."
-                            : "START LIVE ATTENDANCE POLL",
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w900,
-                          fontSize: 14.5,
-                          letterSpacing: 0.5,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 18),
-
-          // Live Active Poll Monitor
-          StreamBuilder<QuerySnapshot>(
-            stream: _db
-                .collection('batches')
-                .doc(widget.batchId)
-                .collection('polls')
-                .where('isActive', isEqualTo: true)
-                .limit(1)
-                .snapshots(),
-            builder: (context, snap) {
-              QueryDocumentSnapshot? activeDoc;
-              if (snap.hasData && snap.data!.docs.isNotEmpty) {
-                activeDoc = snap.data!.docs.first;
-              }
-
-              if (activeDoc == null && widget.batchId == AppConfig.defaultBatchId) {
-                return StreamBuilder<QuerySnapshot>(
-                  stream: _db
-                      .collection('polls')
-                      .where('isActive', isEqualTo: true)
-                      .limit(1)
-                      .snapshots(),
-                  builder: (context, rootSnap) {
-                    if (rootSnap.hasData && rootSnap.data!.docs.isNotEmpty) {
-                      return _renderActivePollCard(rootSnap.data!.docs.first, isDark);
-                    }
-                    return const SizedBox.shrink();
-                  },
-                );
-              }
-
-              if (activeDoc == null) {
-                return const SizedBox.shrink();
-              }
-
-              return _renderActivePollCard(activeDoc, isDark);
-            },
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _renderActivePollCard(QueryDocumentSnapshot doc, bool isDark) {
-    final data = doc.data() as Map<String, dynamic>;
-    final String pollType = (data['lectureType'] ?? 'Theory').toString();
-    final bool isPractical = (pollType == 'Practical');
-    final Map<String, dynamic> attendanceMap =
-        Map<String, dynamic>.from(data['attendanceMap'] ?? {});
-    final int presentCount =
-        attendanceMap.values.where((v) => v == true).length;
-    final int totalCount = attendanceMap.length;
-
-    return Container(
-      padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        color: isDark ? const Color(0xFF064E3B).withValues(alpha: 0.4) : const Color(0xFFF0FDF4),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: const Color(0xFF10B981), width: 1.8),
-      ),
-      child: Column(
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Text(
-                "🔴 LIVE: ${data['lectureName']}",
-                style: TextStyle(
-                  fontSize: 16.5,
-                  fontWeight: FontWeight.w900,
-                  color: AppTheme.textPrimary(context),
-                ),
               ),
-              const SizedBox(width: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                decoration: BoxDecoration(
-                  color: isPractical ? const Color(0xFF8B5CF6) : const Color(0xFF2563EB),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Text(
-                  pollType.toUpperCase(),
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w900,
-                    fontSize: 11,
+              const SizedBox(height: 18),
+              SizedBox(
+                width: double.infinity,
+                height: 54,
+                child: FilledButton.icon(
+                  onPressed: _isStartingPoll ? null : _handleStartLivePoll,
+                  icon: _isStartingPoll
+                      ? ExpressiveLoader(
+                          size: 20,
+                          contained: false,
+                          color: surface,
+                        )
+                      : const Icon(Icons.sensors_rounded, size: 22),
+                  label: Text(
+                    _isStartingPoll
+                        ? "Starting Live Poll..."
+                        : "Start Live Poll",
                   ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 8),
+        ),
+      ],
+    );
+  }
+
+  Widget _renderActivePollCard(QueryDocumentSnapshot doc, bool isDark) {
+    final data = doc.data() as FirestoreMap;
+    final String pollType = (data['lectureType'] ?? 'Theory').toString();
+    final FirestoreMap attendanceMap =
+        FirestoreMap.from(data['attendanceMap'] ?? {});
+    final int presentCount =
+        attendanceMap.values.where((v) => v == true).length;
+    final int totalCount = attendanceMap.length;
+
+    final Color cardBg =
+        isDark ? const Color(0xFFF5F5F7) : const Color(0xFF111114);
+    final Color cardFg =
+        isDark ? const Color(0xFF09090B) : const Color(0xFFFFFFFF);
+    final Color green =
+        isDark ? const Color(0xFF059669) : const Color(0xFF34D399);
+    final Color red =
+        isDark ? const Color(0xFFE11D48) : const Color(0xFFFB7185);
+
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: cardBg,
+        borderRadius: BorderRadius.circular(30),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 9,
+                height: 9,
+                decoration: BoxDecoration(color: green, shape: BoxShape.circle),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                "LIVE NOW • ${pollType.toUpperCase()}",
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 1.2,
+                  color: green,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                "$presentCount / $totalCount",
+                style: TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: -0.6,
+                  color: cardFg,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
           Text(
-            "$presentCount / $totalCount Present",
-            style: const TextStyle(
-              fontSize: 28,
+            (data['lectureName'] ?? 'Lecture').toString(),
+            style: TextStyle(
+              fontSize: 20,
               fontWeight: FontWeight.w900,
-              color: Color(0xFF10B981),
+              letterSpacing: -0.5,
+              color: cardFg,
             ),
           ),
-          const SizedBox(height: 14),
-          ElevatedButton.icon(
-            onPressed: () async {
-              await _attendanceService.finalizeLivePoll(
-                doc.id,
-                batchId: widget.batchId,
-              );
-            },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFFEF4444),
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(
-                horizontal: 24,
-                vertical: 16,
+          const SizedBox(height: 16),
+          SizedBox(
+            height: 50,
+            child: FilledButton.icon(
+              onPressed: () async {
+                await _attendanceService.finalizeLivePoll(
+                  doc.id,
+                  batchId: widget.batchId,
+                );
+              },
+              style: FilledButton.styleFrom(
+                backgroundColor: red,
+                foregroundColor: Colors.white,
               ),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-              ),
-            ),
-            icon: const Icon(Icons.stop_circle_rounded),
-            label: const FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(
-                "END POLL NOW & FINALIZE ABSENTEES",
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
+              icon: const Icon(Icons.stop_circle_outlined, size: 20),
+              label: const Text("End Poll & Finalize"),
             ),
           ),
         ],
@@ -694,434 +744,335 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
     );
   }
 
-  Widget _timerChip(String label, int seconds) {
+  Widget _timerPill(String label, int seconds) {
     final bool selected = _selectedDurationSeconds == seconds;
-    return ChoiceChip(
-      label: Text(label),
-      selected: selected,
-      selectedColor: const Color(0xFF2563EB),
-      backgroundColor: AppTheme.innerBg(context),
-      side: BorderSide(
-        color: selected ? const Color(0xFF2563EB) : AppTheme.borderColor(context),
+    final Color fg = AppTheme.textPrimary(context);
+    final Color surface = AppTheme.cardBg(context);
+    final Color inner = AppTheme.innerBg(context);
+
+    return Expanded(
+      child: GestureDetector(
+        onTap: () => setState(() => _selectedDurationSeconds = seconds),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          padding: const EdgeInsets.symmetric(vertical: 11),
+          decoration: BoxDecoration(
+            color: selected ? fg : inner,
+            borderRadius: BorderRadius.circular(16),
+          ),
+          alignment: Alignment.center,
+          child: Text(
+            label,
+            style: TextStyle(
+              color: selected ? surface : fg,
+              fontWeight: FontWeight.w800,
+              fontSize: 13.5,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
       ),
-      labelStyle: TextStyle(
-        color: selected ? Colors.white : AppTheme.textPrimary(context),
-        fontWeight: FontWeight.bold,
-      ),
-      onSelected: (_) => setState(() => _selectedDurationSeconds = seconds),
     );
   }
 
   // ===========================================================================
-  // TAB 2: MANUAL ROLL CALL MODE (WITH DYNAMIC STUDENTS & LECTURE TYPE TOGGLE)
+  // TAB 2: MANUAL ROLL CALL MODE
   // ===========================================================================
   Widget _buildManualRollCallTab() {
-    final bool isDark = AppTheme.isDark(context);
+    final Color surface = AppTheme.cardBg(context);
+    final Color inner = AppTheme.innerBg(context);
+    final Color fg = AppTheme.textPrimary(context);
+    final Color muted = AppTheme.textSecondary(context);
+    final Color green = AppTheme.green(context);
+    final Color red = AppTheme.red(context);
+    final double bottomInset = MediaQuery.of(context).padding.bottom;
 
-    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: _authService.getStudentsStream(batchId: widget.batchId),
-      builder: (context, snapshot) {
-        List<StudentModel> students = [];
-        if (snapshot.hasData && snapshot.data!.docs.isNotEmpty) {
-          students = snapshot.data!.docs
-              .map((d) => StudentModel.fromMap(d.data(), d.id))
-              .toList();
-        } else if (widget.batchId == AppConfig.defaultBatchId) {
-          students = AppConfig.initialRoster
-              .map((s) => StudentModel(
-                    rollNo: s.rollNo,
-                    prn: s.prn,
-                    fullName: s.fullName,
-                    shortName: s.shortName,
-                    isCR: s.isCR,
-                  ))
-              .toList();
-        }
+    final int presentCount =
+        _students.where((s) => _manualRollCallMap[s.rollNo] == true).length;
+    final int totalCount = _students.length;
 
-        for (final s in students) {
-          _manualRollCallMap.putIfAbsent(s.rollNo, () => true);
-        }
-
-        final int presentCount =
-            _manualRollCallMap.values.where((v) => v == true).length;
-        final int totalCount = students.length;
-
-        return Column(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(14),
-              color: AppTheme.cardBg(context),
-              child: Column(
+    return Column(
+      children: [
+        Container(
+          margin: const EdgeInsets.fromLTRB(18, 4, 18, 10),
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: BorderRadius.circular(26),
+            border: Border.all(color: AppTheme.hairline(context)),
+          ),
+          child: Column(
+            children: [
+              _buildLectureTypeToggle(
+                value: _manualLectureType,
+                onChanged: (v) => setState(() => _manualLectureType = v),
+              ),
+              const SizedBox(height: 10),
+              Row(
                 children: [
-                  // 2-SEGMENT TOGGLE: [ Theory Lecture | Practical Lab ] (Requirement 2)
-                  Container(
-                    decoration: BoxDecoration(
-                      color: AppTheme.innerBg(context),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: AppTheme.borderColor(context)),
-                    ),
-                    padding: const EdgeInsets.all(4),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: GestureDetector(
-                            onTap: () => setState(() => _manualLectureType = 'Theory'),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(vertical: 9),
-                              decoration: BoxDecoration(
-                                color: _manualLectureType == 'Theory'
-                                    ? const Color(0xFF2563EB)
-                                    : Colors.transparent,
-                                borderRadius: BorderRadius.circular(9),
-                              ),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Icon(
-                                    Icons.menu_book_rounded,
-                                    size: 15,
-                                    color: _manualLectureType == 'Theory'
-                                        ? Colors.white
-                                        : AppTheme.textSecondary(context),
-                                  ),
-                                  const SizedBox(width: 5),
-                                  Text(
-                                    "Theory Lecture",
-                                    style: TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 12.5,
-                                      color: _manualLectureType == 'Theory'
-                                          ? Colors.white
-                                          : AppTheme.textSecondary(context),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                        Expanded(
-                          child: GestureDetector(
-                            onTap: () => setState(() => _manualLectureType = 'Practical'),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(vertical: 9),
-                              decoration: BoxDecoration(
-                                color: _manualLectureType == 'Practical'
-                                    ? const Color(0xFF8B5CF6)
-                                    : Colors.transparent,
-                                borderRadius: BorderRadius.circular(9),
-                              ),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Icon(
-                                    Icons.science_rounded,
-                                    size: 15,
-                                    color: _manualLectureType == 'Practical'
-                                        ? Colors.white
-                                        : AppTheme.textSecondary(context),
-                                  ),
-                                  const SizedBox(width: 5),
-                                  Text(
-                                    "Practical Lab",
-                                    style: TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 12.5,
-                                      color: _manualLectureType == 'Practical'
-                                          ? Colors.white
-                                          : AppTheme.textSecondary(context),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-
-                  TextField(
-                    controller: _manualLectureCtrl,
-                    style: TextStyle(color: AppTheme.textPrimary(context)),
-                    decoration: InputDecoration(
-                      labelText: "Lecture / Subject Name",
-                      labelStyle: TextStyle(color: AppTheme.textSecondary(context)),
-                      prefixIcon: Icon(
-                        Icons.edit_note_rounded,
-                        color: AppTheme.textSecondary(context),
+                  Expanded(
+                    child: TextField(
+                      controller: _manualLectureCtrl,
+                      style: TextStyle(
+                        color: fg,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 14,
                       ),
-                      filled: true,
-                      fillColor: AppTheme.innerBg(context),
-                      contentPadding:
-                          const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide(color: AppTheme.borderColor(context)),
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide(color: AppTheme.borderColor(context)),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: const BorderSide(
-                          color: Color(0xFF2563EB),
-                          width: 1.5,
-                        ),
+                      decoration: const InputDecoration(
+                        hintText: "Subject Name",
+                        prefixIcon: Icon(Icons.edit_note_rounded, size: 20),
+                        contentPadding:
+                            EdgeInsets.symmetric(horizontal: 12, vertical: 11),
                       ),
                     ),
                   ),
-                  const SizedBox(height: 10),
-
-                  // Lecture Date Picker Row
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: AppTheme.innerBg(context),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: AppTheme.borderColor(context)),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(
-                          Icons.calendar_month_rounded,
-                          size: 18,
-                          color: Color(0xFF2563EB),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          "Date: ${DateFormat('dd MMM yyyy (EEEE)').format(_manualLectureDate)}",
-                          style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 13,
-                            color: AppTheme.textPrimary(context),
-                          ),
-                        ),
-                        const Spacer(),
-                        TextButton.icon(
-                          style: TextButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 10, vertical: 4),
-                            visualDensity: VisualDensity.compact,
-                          ),
-                          icon: const Icon(Icons.edit_calendar_rounded, size: 16),
-                          label: const Text(
-                            "Change Date",
-                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
-                          ),
-                          onPressed: () async {
-                            final picked = await showDatePicker(
-                              context: context,
-                              initialDate: _manualLectureDate,
-                              firstDate: DateTime(2025, 1, 1),
-                              lastDate: DateTime.now(),
-                            );
-                            if (picked != null) {
-                              setState(() => _manualLectureDate = picked);
-                            }
-                          },
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        "Present: $presentCount / $totalCount",
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w900,
-                          color: Color(0xFF10B981),
-                          fontSize: 15,
-                        ),
+                  const SizedBox(width: 8),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(18),
+                    onTap: () async {
+                      final picked = await showDatePicker(
+                        context: context,
+                        initialDate: _manualLectureDate,
+                        firstDate: DateTime(2025, 1, 1),
+                        lastDate: DateTime.now(),
+                      );
+                      if (picked != null) {
+                        setState(() => _manualLectureDate = picked);
+                      }
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 13),
+                      decoration: BoxDecoration(
+                        color: inner,
+                        borderRadius: BorderRadius.circular(18),
                       ),
-                      Row(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          TextButton(
-                            onPressed: () {
-                              setState(() {
-                                for (final s in students) {
-                                  _manualRollCallMap[s.rollNo] = true;
-                                }
-                              });
-                            },
-                            child: const Text(
-                              "Mark All Present",
-                              style: TextStyle(
-                                color: Color(0xFF10B981),
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
-                          TextButton(
-                            onPressed: () {
-                              setState(() {
-                                for (final s in students) {
-                                  _manualRollCallMap[s.rollNo] = false;
-                                }
-                              });
-                            },
-                            child: const Text(
-                              "Mark All Absent",
-                              style: TextStyle(
-                                color: Color(0xFFEF4444),
-                                fontWeight: FontWeight.bold,
-                              ),
+                          Icon(Icons.calendar_today_rounded,
+                              size: 15, color: fg),
+                          const SizedBox(width: 6),
+                          Text(
+                            DateFormat('dd MMM').format(_manualLectureDate),
+                            style: TextStyle(
+                              fontWeight: FontWeight.w800,
+                              fontSize: 12.5,
+                              color: fg,
                             ),
                           ),
                         ],
                       ),
-                    ],
+                    ),
                   ),
                 ],
               ),
-            ),
-            Expanded(
-              child: students.isEmpty
-                  ? Center(
-                      child: Text(
-                        "No students in this batch.",
-                        style: TextStyle(color: AppTheme.textSecondary(context)),
-                      ),
-                    )
-                  : ListView.builder(
-                      padding: const EdgeInsets.all(12),
-                      itemCount: students.length,
-                      itemBuilder: (context, index) {
-                        final student = students[index];
-                        final bool isPresent =
-                            _manualRollCallMap[student.rollNo] ?? true;
-
-                        final Color cardBg = isPresent
-                            ? (isDark
-                                ? const Color(0xFF064E3B).withValues(alpha: 0.35)
-                                : const Color(0xFFECFDF5))
-                            : (isDark
-                                ? const Color(0xFF7F1D1D).withValues(alpha: 0.3)
-                                : const Color(0xFFFEF2F2));
-
-                        final Color accentColor = isPresent
-                            ? const Color(0xFF10B981)
-                            : const Color(0xFFEF4444);
-
-                        return Card(
-                          color: cardBg,
-                          margin: const EdgeInsets.only(bottom: 8),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                            side: BorderSide(color: accentColor.withValues(alpha: 0.6)),
-                          ),
-                          child: ListTile(
-                            onTap: () {
-                              setState(() {
-                                _manualRollCallMap[student.rollNo] = !isPresent;
-                              });
-                            },
-                            leading: CircleAvatar(
-                              backgroundColor: accentColor,
-                              child: Text(
-                                student.rollNo.toString().padLeft(2, '0'),
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w900,
-                                ),
-                              ),
-                            ),
-                            title: Text(
-                              student.fullName,
-                              style: TextStyle(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 13.5,
-                                color: AppTheme.textPrimary(context),
-                              ),
-                            ),
-                            subtitle: Text(
-                              "PRN: ${student.prn}",
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: AppTheme.textSecondary(context),
-                              ),
-                            ),
-                            trailing: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                color: accentColor,
-                                borderRadius: BorderRadius.circular(20),
-                              ),
-                              child: Text(
-                                isPresent ? "PRESENT" : "ABSENT",
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w900,
-                                  fontSize: 11,
-                                ),
-                              ),
-                            ),
-                          ),
-                        );
-                      },
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: green.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(99),
                     ),
-            ),
-            Padding(
-              padding: const EdgeInsets.all(14),
-              child: SizedBox(
-                width: double.infinity,
-                child: ElevatedButton.icon(
-                  onPressed: _isSavingManual
-                      ? null
-                      : () => _handleSaveManualRollCall(students),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF10B981),
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 24,
-                      vertical: 16,
-                    ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                  ),
-                  icon: const Icon(Icons.save_rounded),
-                  label: FittedBox(
-                    fit: BoxFit.scaleDown,
                     child: Text(
-                      _isSavingManual
-                          ? "SAVING ATTENDANCE..."
-                          : "SAVE & FINALIZE ATTENDANCE",
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w900,
-                        fontSize: 15,
+                      "$presentCount / $totalCount Present",
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        color: green,
+                        fontSize: 12.5,
+                        fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
                   ),
+                  const Spacer(),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: () {
+                      setState(() {
+                        for (final s in _students) {
+                          _manualRollCallMap[s.rollNo] = true;
+                        }
+                      });
+                    },
+                    child: Text(
+                      "All P",
+                      style:
+                          TextStyle(color: green, fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: () {
+                      setState(() {
+                        for (final s in _students) {
+                          _manualRollCallMap[s.rollNo] = false;
+                        }
+                      });
+                    },
+                    child: Text(
+                      "All A",
+                      style: TextStyle(color: red, fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: _students.isEmpty
+              ? Center(
+                  child: Text(
+                    "No students in this batch.",
+                    style: TextStyle(color: muted),
+                  ),
+                )
+              : ListView.separated(
+                  padding: const EdgeInsets.fromLTRB(18, 2, 18, 12),
+                  itemCount: _students.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 8),
+                  itemBuilder: (context, index) {
+                    final student = _students[index];
+                    final bool isPresent =
+                        _manualRollCallMap[student.rollNo] ?? true;
+                    final Color tone = isPresent ? green : red;
+
+                    return Material(
+                      color: surface,
+                      borderRadius: BorderRadius.circular(20),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        onTap: () {
+                          setState(() {
+                            _manualRollCallMap[student.rollNo] = !isPresent;
+                          });
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 14, vertical: 12),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                              color: isPresent
+                                  ? AppTheme.hairline(context)
+                                  : red.withValues(alpha: 0.45),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 38,
+                                height: 38,
+                                decoration: BoxDecoration(
+                                  color: tone.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(13),
+                                ),
+                                alignment: Alignment.center,
+                                child: Text(
+                                  student.rollNo.toString().padLeft(2, '0'),
+                                  style: TextStyle(
+                                    color: tone,
+                                    fontWeight: FontWeight.w900,
+                                    fontSize: 13.5,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      student.fullName,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w700,
+                                        fontSize: 13.5,
+                                        color: fg,
+                                      ),
+                                    ),
+                                    Text(
+                                      "PRN ${student.prn}",
+                                      style: TextStyle(
+                                          fontSize: 11.5, color: muted),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              AnimatedContainer(
+                                duration: const Duration(milliseconds: 160),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 12, vertical: 6),
+                                decoration: BoxDecoration(
+                                  color: isPresent
+                                      ? green
+                                      : red.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(99),
+                                ),
+                                child: Text(
+                                  isPresent ? "PRESENT" : "ABSENT",
+                                  style: TextStyle(
+                                    color: isPresent ? Colors.white : red,
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 11,
+                                    letterSpacing: 0.4,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  },
                 ),
+        ),
+        Padding(
+          padding: EdgeInsets.fromLTRB(18, 6, 18, bottomInset + 90),
+          child: SizedBox(
+            width: double.infinity,
+            height: 54,
+            child: FilledButton.icon(
+              onPressed: _isSavingManual
+                  ? null
+                  : () => _handleSaveManualRollCall(_students),
+              icon: _isSavingManual
+                  ? ExpressiveLoader(
+                      size: 20,
+                      contained: false,
+                      color: surface,
+                    )
+                  : const Icon(Icons.check_rounded),
+              label: Text(
+                _isSavingManual
+                    ? "Saving Attendance..."
+                    : "Save & Finalize ($presentCount/$totalCount)",
               ),
             ),
-          ],
-        );
-      },
+          ),
+        ),
+      ],
     );
   }
 
   // ===========================================================================
-  // TAB 3: LECTURE HISTORY, OVERRIDE, DELETE RECORD & EXPORT (WITH TYPE BADGES)
+  // TAB 3: LECTURE HISTORY, OVERRIDE, DELETE & EXPORT
   // ===========================================================================
   Widget _buildHistoryAndOverrideTab() {
     return StreamBuilder<QuerySnapshot>(
-      stream: _db
-          .collection('batches')
-          .doc(widget.batchId)
-          .collection('polls')
-          .orderBy('createdAt', descending: true)
-          .limit(30)
-          .snapshots(),
+      stream: _historyStream,
       builder: (context, snapshot) {
         List<QueryDocumentSnapshot> docs = [];
         if (snapshot.hasData && snapshot.data!.docs.isNotEmpty) {
@@ -1130,11 +1081,7 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
 
         if (docs.isEmpty && widget.batchId == AppConfig.defaultBatchId) {
           return StreamBuilder<QuerySnapshot>(
-            stream: _db
-                .collection('polls')
-                .orderBy('createdAt', descending: true)
-                .limit(30)
-                .snapshots(),
+            stream: _rootHistoryStream,
             builder: (context, rootSnap) {
               if (rootSnap.hasData && rootSnap.data!.docs.isNotEmpty) {
                 return _renderHistoryList(rootSnap.data!.docs);
@@ -1164,215 +1111,208 @@ class _CrAttendanceScreenState extends State<CrAttendanceScreen>
   }
 
   Widget _renderHistoryList(List<QueryDocumentSnapshot> docs) {
-    return ListView.builder(
-      padding: const EdgeInsets.all(14),
+    final Color surface = AppTheme.cardBg(context);
+    final Color inner = AppTheme.innerBg(context);
+    final Color fg = AppTheme.textPrimary(context);
+    final Color muted = AppTheme.textSecondary(context);
+    final Color green = AppTheme.green(context);
+    final Color red = AppTheme.red(context);
+    final double bottomInset = MediaQuery.of(context).padding.bottom;
+
+    return ListView.separated(
+      padding: EdgeInsets.fromLTRB(18, 4, 18, bottomInset + 104),
       itemCount: docs.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 12),
       itemBuilder: (context, index) {
         final doc = docs[index];
-        final data = doc.data() as Map<String, dynamic>;
+        final data = doc.data() as FirestoreMap;
         final String pollId = doc.id;
         final String lectureName =
             (data['lectureName'] ?? 'Lecture').toString();
-        final String lectureType =
-            (data['lectureType'] ?? 'Theory').toString();
-        final bool isPractical = (lectureType == 'Practical');
+        final String lectureType = (data['lectureType'] ?? 'Theory').toString();
 
         final Timestamp? createdTs = data['createdAt'] as Timestamp?;
         final DateTime date = createdTs?.toDate() ?? DateTime.now();
-        final Map<String, dynamic> attendanceMap =
-            Map<String, dynamic>.from(data['attendanceMap'] ?? {});
+        final FirestoreMap attendanceMap =
+            FirestoreMap.from(data['attendanceMap'] ?? {});
         final int presentCount =
             attendanceMap.values.where((v) => v == true).length;
         final int totalCount = attendanceMap.length;
 
-        return Card(
-          color: AppTheme.cardBg(context),
-          margin: const EdgeInsets.only(bottom: 12),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-            side: BorderSide(color: AppTheme.borderColor(context)),
-          ),
-          child: ExpansionTile(
-            title: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    lectureName,
-                    style: TextStyle(
-                      fontWeight: FontWeight.w900,
-                      fontSize: 16,
-                      color: AppTheme.textPrimary(context),
-                    ),
-                  ),
-                ),
-                // [Theory] or [Practical] Badge (Requirement 2)
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: isPractical ? const Color(0xFF8B5CF6) : const Color(0xFF2563EB),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Text(
-                    lectureType.toUpperCase(),
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w900,
-                      fontSize: 10.5,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            subtitle: Text(
-              "${DateFormat('dd MMM yyyy, hh:mm a').format(date)} • Present: $presentCount/$totalCount",
-              style: TextStyle(
-                fontSize: 12,
-                color: AppTheme.textSecondary(context),
-              ),
-            ),
-            trailing: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                IconButton(
-                  tooltip: "Export 1-Pager Image",
-                  icon: const Icon(
-                    Icons.image_outlined,
-                    color: Color(0xFF10B981),
-                  ),
-                  onPressed: () {
-                    _openExportDialog(
-                      lectureName: lectureName,
-                      lectureType: lectureType,
-                      date: date,
-                      attendanceMap: attendanceMap,
-                    );
-                  },
-                ),
-                IconButton(
-                  tooltip: "Delete Poll Record",
-                  icon: const Icon(
-                    Icons.delete_outline_rounded,
-                    color: Color(0xFFEF4444),
-                  ),
-                  onPressed: () {
-                    _confirmDeletePoll(pollId, lectureName);
-                  },
-                ),
-              ],
-            ),
-            children: [
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    ElevatedButton.icon(
-                      onPressed: () {
-                        _openExportDialog(
-                          lectureName: lectureName,
-                          lectureType: lectureType,
-                          date: date,
-                          attendanceMap: attendanceMap,
-                        );
-                      },
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFF10B981),
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 24,
-                          vertical: 16,
-                        ),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                      ),
-                      icon: const Icon(Icons.share_rounded),
-                      label: const FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Text(
-                          "EXPORT 1-PAGER IMAGE FOR WHATSAPP",
-                          style: TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      "Post-Poll Override: Tap any student below to toggle Present/Absent (auto-updates cumulative & $lectureType stats):",
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: AppTheme.isDark(context)
-                            ? const Color(0xFFFBBF24)
-                            : const Color(0xFFD97706),
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-                      stream: _authService.getStudentsStream(batchId: widget.batchId),
-                      builder: (context, sSnap) {
-                        List<StudentModel> students = [];
-                        if (sSnap.hasData && sSnap.data!.docs.isNotEmpty) {
-                          students = sSnap.data!.docs
-                              .map((d) => StudentModel.fromMap(d.data(), d.id))
-                              .toList();
-                        } else {
-                          // Build from attendanceMap keys if student docs not found
-                          for (final key in attendanceMap.keys) {
-                            final roll = int.tryParse(key);
-                            if (roll != null) {
-                              students.add(StudentModel(
-                                rollNo: roll,
-                                prn: "",
-                                fullName: "Roll $roll",
-                                shortName: "Roll $roll",
-                              ));
-                            }
-                          }
-                          students.sort((a, b) => a.rollNo.compareTo(b.rollNo));
-                        }
+        final List<StudentModel> students = _students.isNotEmpty
+            ? _students
+            : (attendanceMap.keys
+                .map(int.tryParse)
+                .whereType<int>()
+                .map((r) => StudentModel(
+                      rollNo: r,
+                      prn: "",
+                      fullName: "Roll $r",
+                      shortName: "Roll $r",
+                    ))
+                .toList()
+              ..sort((a, b) => a.rollNo.compareTo(b.rollNo)));
 
-                        return Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: students.map((student) {
-                            final bool isPres =
-                                attendanceMap[student.rollNo.toString()] == true;
-                            return ActionChip(
-                              backgroundColor: isPres
-                                  ? const Color(0xFF065F46)
-                                  : const Color(0xFF991B1B),
-                              side: BorderSide(
-                                color: isPres
-                                    ? const Color(0xFF34D399)
-                                    : const Color(0xFFF87171),
-                              ),
-                              label: Text(
-                                "${student.rollNo.toString().padLeft(2, '0')}. ${student.shortName}",
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                              onPressed: () async {
-                                await _attendanceService
-                                    .toggleStudentAttendanceOverride(
-                                  pollId: pollId,
-                                  rollNo: student.rollNo,
-                                  newPresentStatus: !isPres,
-                                  batchId: widget.batchId,
-                                );
-                              },
-                            );
-                          }).toList(),
-                        );
-                      },
+        return Container(
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: BorderRadius.circular(26),
+            border: Border.all(color: AppTheme.hairline(context)),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Theme(
+            data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+            child: ExpansionTile(
+              tilePadding:
+                  const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
+              childrenPadding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
+              title: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      lectureName,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 15.5,
+                        letterSpacing: -0.2,
+                        color: fg,
+                      ),
                     ),
-                    const SizedBox(height: 12),
-                  ],
+                  ),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: inner,
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                    child: Text(
+                      lectureType.toUpperCase(),
+                      style: TextStyle(
+                        color: fg,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 10,
+                        letterSpacing: 0.6,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              subtitle: Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  "${DateFormat('dd MMM yyyy · hh:mm a').format(date)}  •  $presentCount/$totalCount",
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: muted,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
                 ),
               ),
-            ],
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: "Share 1-Pager Image",
+                    icon: Icon(Icons.ios_share_rounded, color: fg, size: 20),
+                    onPressed: () {
+                      _openExportDialog(
+                        lectureName: lectureName,
+                        lectureType: lectureType,
+                        date: date,
+                        attendanceMap: attendanceMap,
+                        roster: students,
+                      );
+                    },
+                  ),
+                  IconButton(
+                    tooltip: "Delete Record",
+                    icon: Icon(Icons.delete_outline_rounded,
+                        color: red, size: 20),
+                    onPressed: () => _confirmDeletePoll(pollId, lectureName),
+                  ),
+                ],
+              ),
+              children: [
+                SizedBox(
+                  width: double.infinity,
+                  height: 48,
+                  child: FilledButton.icon(
+                    onPressed: () {
+                      _openExportDialog(
+                        lectureName: lectureName,
+                        lectureType: lectureType,
+                        date: date,
+                        attendanceMap: attendanceMap,
+                        roster: students,
+                      );
+                    },
+                    icon: const Icon(Icons.share_rounded, size: 18),
+                    label: const Text("Export Image for WhatsApp"),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    "TAP TO OVERRIDE ($lectureType stats auto-sync)",
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1.0,
+                      color: muted,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Wrap(
+                    spacing: 7,
+                    runSpacing: 7,
+                    children: students.map((student) {
+                      final bool isPres =
+                          attendanceMap[student.rollNo.toString()] == true;
+                      return GestureDetector(
+                        onTap: () async {
+                          await _attendanceService
+                              .toggleStudentAttendanceOverride(
+                            pollId: pollId,
+                            rollNo: student.rollNo,
+                            newPresentStatus: !isPres,
+                            batchId: widget.batchId,
+                          );
+                        },
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 160),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 11, vertical: 7),
+                          decoration: BoxDecoration(
+                            color: isPres
+                                ? green.withValues(alpha: 0.16)
+                                : red.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(99),
+                            border: Border.all(
+                              color: isPres
+                                  ? green.withValues(alpha: 0.5)
+                                  : red.withValues(alpha: 0.45),
+                            ),
+                          ),
+                          child: Text(
+                            "${student.rollNo.toString().padLeft(2, '0')} · ${student.shortName}",
+                            style: TextStyle(
+                              color: isPres ? green : red,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ),
+              ],
+            ),
           ),
         );
       },

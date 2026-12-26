@@ -1,10 +1,11 @@
+import 'dart:async';
 import 'package:geolocator/geolocator.dart';
 import '../config/app_config.dart';
 
 class GeofenceService {
   /// Request Location Permission & Verify 250m College Geofence + Anti-Mock GPS
   Future<void> verifyCampusGeofence() async {
-    bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    final bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
     if (!serviceEnabled) {
       throw Exception(
         "Location / GPS is turned OFF. Please enable GPS to mark attendance.",
@@ -27,10 +28,37 @@ class GeofenceService {
       );
     }
 
-    // Fetch High-Accuracy GPS Position
-    final Position position = await Geolocator.getCurrentPosition(
-      locationSettings: const LocationSettings(accuracy: LocationAccuracy.best),
-    );
+    // Try High accuracy with timeout, then fallback to Medium, then recent cached fix
+    Position? position;
+    try {
+      position = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 12),
+        ),
+      );
+    } on TimeoutException {
+      try {
+        position = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.medium,
+            timeLimit: Duration(seconds: 8),
+          ),
+        );
+      } catch (_) {
+        final lastKnown = await Geolocator.getLastKnownPosition();
+        if (lastKnown != null &&
+            DateTime.now().difference(lastKnown.timestamp).inMinutes <= 2) {
+          position = lastKnown;
+        }
+      }
+    }
+
+    if (position == null) {
+      throw Exception(
+        "Could not get GPS lock indoors. Step closer to a window or toggle Location OFF/ON and try again.",
+      );
+    }
 
     // ANTI-SPOOF CHECK: Block Fake GPS / Mock Location Apps
     if (position.isMocked) {
@@ -39,7 +67,6 @@ class GeofenceService {
       );
     }
 
-    // Strictly hardcoded College Geofence Coordinates & 250m radius (Never from Firestore)
     const double collegeLat = AppConfig.collegeLat;
     const double collegeLng = AppConfig.collegeLng;
     const double maxRadius = AppConfig.defaultGeofenceRadiusMeters; // 250.0m
