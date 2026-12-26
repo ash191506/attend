@@ -4,6 +4,7 @@ class StudentSeedModel {
   final String fullName;
   final String shortName;
   final bool isCR;
+  final bool isAssistCR;
 
   const StudentSeedModel({
     required this.rollNo,
@@ -11,6 +12,7 @@ class StudentSeedModel {
     required this.fullName,
     required this.shortName,
     this.isCR = false,
+    this.isAssistCR = false,
   });
 
   Map<String, dynamic> toMap() {
@@ -20,30 +22,49 @@ class StudentSeedModel {
       'fullName': fullName,
       'shortName': shortName,
       'isCR': isCR,
+      'isAssistCR': isAssistCR,
       'lecturesAttended': 0,
       'totalLecturesHeld': 0,
+      'theoryAttended': 0,
+      'theoryHeld': 0,
+      'practicalAttended': 0,
+      'practicalHeld': 0,
       'boundDeviceId': null,
     };
   }
 }
 
 class AppConfig {
+  // App Branding
+  static const String appTitle = "Attend";
+  static const String appSubtitle = "First Year Pharm D • GCOP";
+
+  // Batch & Multi-Class Configuration
+  static const String defaultBatchId = 'pharmd_fy_2026';
+  static const String defaultBatchName = "First Year Pharm D";
+
   // College Details
   static const String collegeName =
       "GOVT. COLLEGE OF PHARMACY, CHH. SAMBHAJINAGAR";
   static const String batchTitle = "First Year Pharm D (A.Y. 2026-27)";
 
   // Default CR Whitelist Configuration (Also synced & editable in Firestore config/cr_settings)
-  static const String defaultCr1Email = "yash.cr@gmail.com";
+  static const String defaultCr1Email = "yashpawar0419@gmail.com";
   static const int defaultCr1RollNo = 27; // PAWAR YASH ABHIMANYU
 
-  static const String defaultCr2Email = "samiksha.cr@gmail.com";
+  static const String defaultCr2Email = "Samikshazunjare1@gmail.com";
   static const int defaultCr2RollNo = 32; // ZUNJARE SAMIKSHA DATTRAO
 
-  // Default Geofence Coordinates for Govt College of Pharmacy, Chhatrapati Sambhajinagar
+  // Default Dept. CRs Configuration
+  static const int defaultAssistCr1RollNo = 1;
+  static const int defaultAssistCr2RollNo = 2;
+
+  // Hardcoded Geofence Coordinates & Radius for Govt College of Pharmacy, Chhatrapati Sambhajinagar
+  static const double collegeLat = 19.862188;
+  static const double collegeLng = 75.321063;
   static const double defaultCollegeLat = 19.862188;
   static const double defaultCollegeLng = 75.321063;
-  static const double defaultGeofenceRadiusMeters = 100.0;
+  static const double defaultGeofenceRadiusMeters = 250.0;
 
   // Quick-select Subjects for 1st Year Pharm D
   static const List<String> pharmDSubjects = [

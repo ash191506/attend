@@ -1,26 +1,51 @@
 {
   "project_info": {
-    "project_number": "944222000795",
-    "project_id": "gcp-attendance",
-    "storage_bucket": "gcp-attendance.firebasestorage.app"
+    "project_number": "807933185581",
+    "project_id": "gcop-pharmd-attendance",
+    "storage_bucket": "gcop-pharmd-attendance.firebasestorage.app"
   },
   "client": [
     {
       "client_info": {
-        "mobilesdk_app_id": "1:944222000795:android:b07401eff592b1534b983e",
+        "mobilesdk_app_id": "1:807933185581:android:bc99a1d49e5a1544f632a4",
         "android_client_info": {
-          "package_name": "com.example.gcop_pharmd_attendance"
+          "package_name": "in.ac.gcop.pharmd_attendance"
         }
       },
-      "oauth_client": [],
+      "oauth_client": [
+        {
+          "client_id": "807933185581-t2533nrkhhbk2m9s7pmttr7h4fr1taqn.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "in.ac.gcop.pharmd_attendance",
+            "certificate_hash": "1b6c1e8fd63aa278041d852607e004ac498cb44b"
+          }
+        },
+        {
+          "client_id": "807933185581-00i69nsg4v9gbemtnmgecug7trkrm4dk.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
       "api_key": [
         {
-          "current_key": "AIzaSyBg3lCcelneF8MnpRPnj6fbnCTe9WSu4Jo"
+          "current_key": "AIzaSyCBP2RLuS6WUzePqLDAYSRgG-d1qWxDZ8A"
         }
       ],
       "services": {
         "appinvite_service": {
-          "other_platform_oauth_client": []
+          "other_platform_oauth_client": [
+            {
+              "client_id": "807933185581-00i69nsg4v9gbemtnmgecug7trkrm4dk.apps.googleusercontent.com",
+              "client_type": 3
+            },
+            {
+              "client_id": "807933185581-2j3h5pb41132qgj39hfa1kapkb99rsk4.apps.googleusercontent.com",
+              "client_type": 2,
+              "ios_info": {
+                "bundle_id": "in.ac.gcop.pharmdAttendance"
+              }
+            }
+          ]
         }
       }
     }

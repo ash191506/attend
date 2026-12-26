@@ -6,17 +6,23 @@ import 'package:path_provider/path_provider.dart';
 import 'package:screenshot/screenshot.dart';
 import 'package:share_plus/share_plus.dart';
 import '../config/app_config.dart';
+import '../config/app_theme.dart';
+import '../models/student_model.dart';
 
 class ExportCardDialog extends StatefulWidget {
   final String lectureName;
+  final String lectureType; // 'Theory' or 'Practical'
   final DateTime lectureDate;
   final Map<String, dynamic> attendanceMap;
+  final List<StudentModel>? roster;
 
   const ExportCardDialog({
     super.key,
     required this.lectureName,
+    this.lectureType = 'Theory',
     required this.lectureDate,
     required this.attendanceMap,
+    this.roster,
   });
 
   @override
@@ -51,13 +57,13 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
       await Share.shareXFiles(
         [XFile(imageFile.path)],
         text:
-            "📋 *${AppConfig.collegeName}*\n*${AppConfig.batchTitle}*\n📚 Lecture: *${widget.lectureName}*\n📅 Date: ${DateFormat('dd MMM yyyy (EEEE)').format(widget.lectureDate)}",
+            "📋 *${AppConfig.appTitle}*\n*${AppConfig.appSubtitle}*\n📚 Lecture: *${widget.lectureName}* [${widget.lectureType}]\n📅 Date: ${DateFormat('dd MMM yyyy (EEEE)').format(widget.lectureDate)}",
       );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          backgroundColor: Colors.redAccent,
+          backgroundColor: const Color(0xFFEF4444),
           content: Text("Export error: $e"),
         ),
       );
@@ -68,10 +74,31 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final List<StudentSeedModel> presentStudents = [];
-    final List<StudentSeedModel> absentStudents = [];
+    final bool isDark = AppTheme.isDark(context);
 
-    for (final student in AppConfig.initialRoster) {
+    // Build roster from widget.roster or AppConfig.initialRoster or attendanceMap
+    final List<StudentModel> fullRoster = [];
+    if (widget.roster != null && widget.roster!.isNotEmpty) {
+      fullRoster.addAll(widget.roster!);
+    } else {
+      for (final seed in AppConfig.initialRoster) {
+        fullRoster.add(
+          StudentModel(
+            rollNo: seed.rollNo,
+            prn: seed.prn,
+            fullName: seed.fullName,
+            shortName: seed.shortName,
+            isCR: seed.isCR,
+            isAssistCR: seed.isAssistCR,
+          ),
+        );
+      }
+    }
+
+    final List<StudentModel> presentStudents = [];
+    final List<StudentModel> absentStudents = [];
+
+    for (final student in fullRoster) {
       final bool isPresent =
           widget.attendanceMap[student.rollNo.toString()] == true;
       if (isPresent) {
@@ -81,14 +108,19 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
       }
     }
 
+    final int totalCount = fullRoster.length;
     final String formattedDate =
         DateFormat('dd MMM yyyy').format(widget.lectureDate);
     final String formattedDay = DateFormat('EEEE').format(widget.lectureDate);
+    final bool isPractical = (widget.lectureType == 'Practical');
 
     return Dialog(
-      backgroundColor: const Color(0xFF0F172A),
+      backgroundColor: AppTheme.cardBg(context),
       insetPadding: const EdgeInsets.all(12),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(20),
+        side: BorderSide(color: AppTheme.borderColor(context)),
+      ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -98,16 +130,16 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const Text(
+                Text(
                   "1-Pager Attendance Preview",
                   style: TextStyle(
                     fontWeight: FontWeight.bold,
                     fontSize: 16,
-                    color: Colors.white,
+                    color: AppTheme.textPrimary(context),
                   ),
                 ),
                 IconButton(
-                  icon: const Icon(Icons.close, color: Colors.white70),
+                  icon: Icon(Icons.close, color: AppTheme.textSecondary(context)),
                   onPressed: () => Navigator.pop(context),
                 ),
               ],
@@ -124,45 +156,50 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
                   width: 520,
                   padding: const EdgeInsets.all(20),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF0F172A),
+                    color: isDark ? const Color(0xFF000000) : const Color(0xFFFFFFFF),
                     borderRadius: BorderRadius.circular(18),
-                    border: Border.all(color: Colors.white24, width: 1.5),
+                    border: Border.all(
+                      color: isDark ? const Color(0xFF262629) : const Color(0xFFE2E8F0),
+                      width: 1.5,
+                    ),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      // HEADER BANNER
+                      // HEADER BANNER (Executive 2-shade Blue Gradient)
                       Container(
                         padding: const EdgeInsets.all(16),
                         decoration: BoxDecoration(
-                          gradient: const LinearGradient(
-                            colors: [Color(0xFF1E293B), Color(0xFF312E81)],
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                          ),
+                          gradient: AppTheme.primaryGradient,
                           borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: Colors.indigoAccent),
+                          boxShadow: [
+                            BoxShadow(
+                              color: const Color(0xFF2563EB).withValues(alpha: 0.25),
+                              blurRadius: 10,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
                         ),
                         child: Column(
                           children: [
                             const Text(
-                              AppConfig.collegeName,
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                color: Colors.amberAccent,
-                                fontWeight: FontWeight.w900,
-                                fontSize: 13,
-                                letterSpacing: 0.6,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            const Text(
-                              "${AppConfig.batchTitle} — Attendance Report",
+                              AppConfig.appTitle,
                               textAlign: TextAlign.center,
                               style: TextStyle(
                                 color: Colors.white,
-                                fontWeight: FontWeight.bold,
-                                fontSize: 14,
+                                fontWeight: FontWeight.w900,
+                                fontSize: 18,
+                                letterSpacing: 0.8,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            const Text(
+                              "${AppConfig.appSubtitle} • Attendance Report",
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w600,
+                                fontSize: 13,
                               ),
                             ),
                             const Divider(color: Colors.white24, height: 18),
@@ -174,7 +211,27 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
                                 _infoChip(
                                   Icons.menu_book_rounded,
                                   widget.lectureName,
-                                  Colors.cyanAccent,
+                                  Colors.white,
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isPractical
+                                        ? const Color(0xFF8B5CF6)
+                                        : const Color(0xFF10B981),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    "[${widget.lectureType.toUpperCase()}]",
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.w900,
+                                      fontSize: 11.5,
+                                    ),
+                                  ),
                                 ),
                                 _infoChip(
                                   Icons.calendar_today_rounded,
@@ -190,12 +247,12 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
                                 vertical: 6,
                               ),
                               decoration: BoxDecoration(
-                                color: const Color(0xFF0F172A),
+                                color: Colors.black.withValues(alpha: 0.25),
                                 borderRadius: BorderRadius.circular(20),
                                 border: Border.all(color: Colors.white24),
                               ),
                               child: Text(
-                                "Present: ${presentStudents.length}  |  Absent: ${absentStudents.length}  |  Total: 32",
+                                "Present: ${presentStudents.length}  |  Absent: ${absentStudents.length}  |  Total: $totalCount",
                                 style: const TextStyle(
                                   color: Colors.white,
                                   fontWeight: FontWeight.w900,
@@ -212,7 +269,9 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
                       Container(
                         padding: const EdgeInsets.all(14),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF064E3B).withOpacity(0.35),
+                          color: isDark
+                              ? const Color(0xFF064E3B).withValues(alpha: 0.35)
+                              : const Color(0xFFECFDF5),
                           borderRadius: BorderRadius.circular(14),
                           border: Border.all(
                             color: const Color(0xFF10B981),
@@ -243,10 +302,12 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
                             ),
                             const SizedBox(height: 10),
                             if (presentStudents.isEmpty)
-                              const Text(
+                              Text(
                                 "None marked present.",
                                 style: TextStyle(
-                                    color: Colors.white54, fontSize: 12),
+                                  color: isDark ? Colors.white54 : const Color(0xFF64748B),
+                                  fontSize: 12,
+                                ),
                               )
                             else
                               Wrap(
@@ -261,7 +322,7 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
                                       vertical: 5,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: const Color(0xFF065F46),
+                                      color: isDark ? const Color(0xFF065F46) : const Color(0xFF10B981),
                                       borderRadius: BorderRadius.circular(7),
                                       border: Border.all(
                                         color: const Color(0xFF34D399),
@@ -288,7 +349,9 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
                       Container(
                         padding: const EdgeInsets.all(14),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF7F1D1D).withOpacity(0.35),
+                          color: isDark
+                              ? const Color(0xFF7F1D1D).withValues(alpha: 0.35)
+                              : const Color(0xFFFEF2F2),
                           borderRadius: BorderRadius.circular(14),
                           border: Border.all(
                             color: const Color(0xFFEF4444),
@@ -322,7 +385,10 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
                               const Text(
                                 "100% Attendance! Zero absentees 🎉",
                                 style: TextStyle(
-                                    color: Colors.greenAccent, fontSize: 12),
+                                  color: Color(0xFF10B981),
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                ),
                               )
                             else
                               Wrap(
@@ -337,7 +403,7 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
                                       vertical: 5,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: const Color(0xFF991B1B),
+                                      color: isDark ? const Color(0xFF991B1B) : const Color(0xFFEF4444),
                                       borderRadius: BorderRadius.circular(7),
                                       border: Border.all(
                                         color: const Color(0xFFF87171),
@@ -368,14 +434,22 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
           // Share to WhatsApp Button
           Padding(
             padding: const EdgeInsets.all(16),
-            child: SizedBox(
+            child: Container(
               width: double.infinity,
+              decoration: BoxDecoration(
+                gradient: AppTheme.primaryGradient,
+                borderRadius: BorderRadius.circular(12),
+              ),
               child: ElevatedButton.icon(
                 onPressed: _isExporting ? null : _captureAndShareImage,
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF10B981),
+                  backgroundColor: Colors.transparent,
+                  shadowColor: Colors.transparent,
                   foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 15),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 24,
+                    vertical: 16,
+                  ),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(12),
                   ),
@@ -390,13 +464,17 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
                         ),
                       )
                     : const Icon(Icons.share_rounded),
-                label: Text(
-                  _isExporting
-                      ? "GENERATING HIGH-RES PNG..."
-                      : "SHARE 1-PAGER IMAGE TO WHATSAPP",
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w900,
-                    fontSize: 14,
+                label: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    _isExporting
+                        ? "GENERATING HIGH-RES PNG..."
+                        : "SHARE 1-PAGER IMAGE TO WHATSAPP",
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w900,
+                      fontSize: 14,
+                      letterSpacing: 0.5,
+                    ),
                   ),
                 ),
               ),
@@ -418,7 +496,7 @@ class _ExportCardDialogState extends State<ExportCardDialog> {
           style: TextStyle(
             color: color,
             fontWeight: FontWeight.bold,
-            fontSize: 13,
+            fontSize: 12.5,
           ),
         ),
       ],

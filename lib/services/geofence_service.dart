@@ -1,11 +1,8 @@
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:geolocator/geolocator.dart';
 import '../config/app_config.dart';
 
 class GeofenceService {
-  final FirebaseFirestore _db = FirebaseFirestore.instance;
-
-  /// Request Location Permission & Verify 100m College Geofence + Anti-Mock GPS
+  /// Request Location Permission & Verify 250m College Geofence + Anti-Mock GPS
   Future<void> verifyCampusGeofence() async {
     bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
     if (!serviceEnabled) {
@@ -32,7 +29,7 @@ class GeofenceService {
 
     // Fetch High-Accuracy GPS Position
     final Position position = await Geolocator.getCurrentPosition(
-      desiredAccuracy: LocationAccuracy.best,
+      locationSettings: const LocationSettings(accuracy: LocationAccuracy.best),
     );
 
     // ANTI-SPOOF CHECK: Block Fake GPS / Mock Location Apps
@@ -42,17 +39,10 @@ class GeofenceService {
       );
     }
 
-    // Fetch College Geofence Coordinates from Firestore config/cr_settings
-    final configSnap = await _db.collection('config').doc('cr_settings').get();
-    final configData = configSnap.data() ?? {};
-
-    final double collegeLat =
-        (configData['collegeLat'] ?? AppConfig.defaultCollegeLat).toDouble();
-    final double collegeLng =
-        (configData['collegeLng'] ?? AppConfig.defaultCollegeLng).toDouble();
-    final double maxRadius = (configData['geofenceRadiusMeters'] ??
-            AppConfig.defaultGeofenceRadiusMeters)
-        .toDouble();
+    // Strictly hardcoded College Geofence Coordinates & 250m radius (Never from Firestore)
+    const double collegeLat = AppConfig.collegeLat;
+    const double collegeLng = AppConfig.collegeLng;
+    const double maxRadius = AppConfig.defaultGeofenceRadiusMeters; // 250.0m
 
     final double distanceMeters = Geolocator.distanceBetween(
       position.latitude,
@@ -66,33 +56,5 @@ class GeofenceService {
         "Outside College Geofence! You are ${distanceMeters.toInt()}m away (Max allowed: ${maxRadius.toInt()}m).",
       );
     }
-  }
-
-  /// CR Utility: Recalibrate College GPS Point to current standing location
-  Future<Position> recalibrateCollegeGpsPoint() async {
-    bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
-    if (!serviceEnabled) {
-      throw Exception("Please turn on GPS first.");
-    }
-
-    LocationPermission permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.denied) {
-      permission = await Geolocator.requestPermission();
-    }
-    if (permission == LocationPermission.denied ||
-        permission == LocationPermission.deniedForever) {
-      throw Exception("Location permission is required to recalibrate GPS.");
-    }
-
-    final Position pos = await Geolocator.getCurrentPosition(
-      desiredAccuracy: LocationAccuracy.best,
-    );
-
-    await _db.collection('config').doc('cr_settings').set({
-      'collegeLat': pos.latitude,
-      'collegeLng': pos.longitude,
-    }, SetOptions(merge: true));
-
-    return pos;
   }
 }

@@ -1,0 +1,128 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // HELPER FUNCTIONS & SCHEMA VALIDATORS
+    // =========================================================================
+
+    /// Returns true if the request is from an authenticated Firebase Auth user (e.g. Main CR Google Sign-In)
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    /// Verifies if the authenticated user's email matches the whitelisted CR emails in root config
+    function isWhitelistedCr() {
+      return isAuthenticated() && exists(/databases/$(database)/documents/config/cr_settings) && (
+        request.auth.token.email.lower() == get(/databases/$(database)/documents/config/cr_settings).data.cr1Email.lower() ||
+        request.auth.token.email.lower() == get(/databases/$(database)/documents/config/cr_settings).data.cr2Email.lower()
+      );
+    }
+
+    /// Validates that a student roll number is a valid positive integer (1 to 999)
+    function isValidPositiveRoll(rollVal) {
+      return rollVal is int && rollVal > 0 && rollVal < 1000;
+    }
+
+    /// Validates valid poll creation mode and lecture type
+    function isValidPollCreate(data) {
+      return data.mode in ['auto_poll', 'manual_roll_call'] &&
+             (data.lectureType in ['Theory', 'Practical'] || !('lectureType' in data));
+    }
+
+    // =========================================================================
+    // 1. MULTI-BATCH COLLECTIONS (/batches/{batchId}/...)
+    // =========================================================================
+    match /batches/{batchId} {
+      // All students, CRs, and Assistant CRs can view available batches at GCOP
+      allow read: if true;
+      allow create, update: if request.resource.data.id is string && request.resource.data.name is string;
+      allow delete: if true;
+
+      // Scoped Batch Config (CR Whitelist, GPS Geofence & Leadership Roles)
+      // Supports startup seeding and CR / Assistant CR configuration changes
+      match /config/{configDoc} {
+        allow read: if true;
+        allow create, update: if true;
+        allow delete: if false;
+      }
+
+      // Scoped Batch Students (Roster, Attendance Counters, Theory/Practical Stats & Device Locks)
+      // Supports Student PRN logins, device bindings, CR & Assistant CR roster management
+      match /students/{rollNo} {
+        allow read: if true;
+
+        // CR / Assistant CR adding student or startup initial roster seeding
+        allow create: if isValidPositiveRoll(request.resource.data.rollNo) &&
+                         request.resource.data.fullName is string;
+
+        // Device binding, live poll attendance increments, theory/practical tallies, & post-poll overrides
+        allow update: if isValidPositiveRoll(request.resource.data.rollNo);
+
+        // Student deletion from batch roster
+        allow delete: if true;
+      }
+
+      // Scoped Batch Polls (Live Attendance Polls & Manual Roll Calls)
+      // Supports Main CR and Assistant CR poll creation/finalization, and Student live poll marking
+      match /polls/{pollId} {
+        allow read: if true;
+
+        // Poll creation with Theory vs. Practical type validation
+        allow create: if isValidPollCreate(request.resource.data);
+
+        // Student marking attendance, CR/Assistant CR stopping/finalizing, post-poll manual overrides
+        allow update: if true;
+
+        // CR / Assistant CR deleting attendance record with rollback
+        allow delete: if true;
+      }
+    }
+
+    // =========================================================================
+    // 2. ROOT CONFIG (Backward-Compatibility & First-Launch Seeding)
+    // =========================================================================
+    match /config/{configDoc} {
+      allow read: if true;
+      allow create, update: if true;
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 3. ROOT STUDENTS (Backward-Compatibility & First-Launch Cohort Seeding)
+    // =========================================================================
+    match /students/{rollNo} {
+      allow read: if true;
+      allow create, update: if isValidPositiveRoll(request.resource.data.rollNo);
+      allow delete: if true;
+    }
+
+    // =========================================================================
+    // 4. BOUND DEVICES COLLECTION (Strict 1-Device-Per-Account Anti-Proxy)
+    // =========================================================================
+    // Supports Student PRN hardware device binding & CR/Assistant CR lock reset
+    match /bound_devices/{deviceId} {
+      allow read: if true;
+      allow create, update: if isValidPositiveRoll(request.resource.data.rollNo);
+      allow delete: if true;
+    }
+
+    // =========================================================================
+    // 5. ROOT POLLS (Backward-Compatibility & Live Polls)
+    // =========================================================================
+    match /polls/{pollId} {
+      allow read: if true;
+      allow create: if isValidPollCreate(request.resource.data);
+      allow update: if true;
+      allow delete: if true;
+    }
+
+    // =========================================================================
+    // DEFAULT CATCH-ALL: Deny any undefined collection
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
